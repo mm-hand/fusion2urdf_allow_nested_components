@@ -46,8 +46,11 @@ def write_link_urdf(joints_dict, repo, links_xyz_dict, file_name, inertial_dict)
         f.write('\n')
 
         # others
+        written_links = set(['base_link'])
         for joint in joints_dict:
             name = joints_dict[joint]['child']
+            if name in written_links:
+                continue
             center_of_mass = \
                 [ i-j for i, j in zip(inertial_dict[name]['center_of_mass'], joints_dict[joint]['xyz'])]
             link = Link.Link(name=name, xyz=joints_dict[joint]['xyz'],\
@@ -58,6 +61,7 @@ def write_link_urdf(joints_dict, repo, links_xyz_dict, file_name, inertial_dict)
             link.make_link_xml()
             f.write(link.link_xml)
             f.write('\n')
+            written_links.add(name)
 
 
 def write_joint_urdf(joints_dict, repo, links_xyz_dict, file_name):
@@ -313,8 +317,11 @@ def write_gazebo_xacro(joints_dict, links_xyz_dict, inertial_dict, package_name,
         f.write('\n')
 
         # others
+        written_refs = set(['base_link'])
         for joint in joints_dict:
             name = joints_dict[joint]['child']
+            if name in written_refs:
+                continue
             f.write('<gazebo reference="{}">\n'.format(name))
             f.write('  <material>${body_color}</material>\n')
             f.write('  <mu1>0.2</mu1>\n')
@@ -322,6 +329,7 @@ def write_gazebo_xacro(joints_dict, links_xyz_dict, inertial_dict, package_name,
             f.write('  <self_collide>true</self_collide>\n')
             f.write('</gazebo>\n')
             f.write('\n')
+            written_refs.add(name)
 
         f.write('</robot>\n')
 
@@ -356,8 +364,11 @@ def write_gazebo_sim_xacro(joints_dict, links_xyz_dict, inertial_dict, package_n
         f.write('\n')
 
         # others
+        written_refs = set(['base_link'])
         for joint in joints_dict:
             name = joints_dict[joint]['child']
+            if name in written_refs:
+                continue
             f.write('<gazebo reference="{}">\n'.format(name))
             f.write('  <material>${body_color}</material>\n')
             f.write('  <mu1>0.2</mu1>\n')
@@ -365,6 +376,7 @@ def write_gazebo_sim_xacro(joints_dict, links_xyz_dict, inertial_dict, package_n
             f.write('  <self_collide>true</self_collide>\n')
             f.write('</gazebo>\n')
             f.write('\n')
+            written_refs.add(name)
 
         f.write('</robot>\n')
 

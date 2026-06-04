@@ -37,9 +37,6 @@ def run(context):
             return
 
         root = design.rootComponent  # root component
-        components = design.allComponents
-
-
 
         # set the names
         robot_name = root.name.split()[0]
@@ -117,8 +114,8 @@ def run(context):
             utils.update_package_xml(save_dir, package_name)
 
             # Generate STl files
-            utils.copy_occs(root)
-            utils.export_stl(design, save_dir, components)
+            copied_occs = utils.copy_occs(root)
+            utils.export_stl(design, save_dir, copied_occs)
 
             success_msg = 'Successfully created URDF file and launch file for Gazebo Harmonic'
             ui.messageBox(success_msg, title)
@@ -164,8 +161,8 @@ def run(context):
             utils.update_package_xml(save_dir, package_name)
 
             # Generate STl files
-            utils.copy_occs(root)  
-            utils.export_stl(design, save_dir, components)
+            copied_occs = utils.copy_occs(root)
+            utils.export_stl(design, save_dir, copied_occs)
             success_msg = 'Successfully created URDF file and launch file for Gazebo Classic'
             ui.messageBox(success_msg, title)
 

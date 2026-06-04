@@ -84,6 +84,40 @@ class Link:
         self.link_xml = "\n".join(utils.prettify(link).split("\n")[1:])
 
 
+def get_direct_inertial(occ, accuracy):
+    """
+    Calculate inertial data from bodies owned directly by an occurrence.
+    """
+    bodies = utils.get_direct_bodies(occ)
+    mass = 0.0
+    center_of_mass_cm = [0.0, 0.0, 0.0]
+    moment_inertia_world_cm = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+
+    for body in bodies:
+        prop = body.getPhysicalProperties(accuracy)
+        body_mass = prop.mass
+        body_center = prop.centerOfMass.asArray()
+        mass += body_mass
+        center_of_mass_cm = [
+            total + body_mass * value
+            for total, value in zip(center_of_mass_cm, body_center)
+        ]
+
+        (_, xx, yy, zz, xy, yz, xz) = prop.getXYZMomentsOfInertia()
+        moment_inertia_world_cm = [
+            total + value
+            for total, value in zip(moment_inertia_world_cm, [xx, yy, zz, xy, yz, xz])
+        ]
+
+    if mass == 0:
+        return None
+
+    center_of_mass = [value / mass / 100.0 for value in center_of_mass_cm]
+    moment_inertia_world = [value / 10000.0 for value in moment_inertia_world_cm]
+    inertia = utils.origin2center_of_mass(moment_inertia_world, center_of_mass, mass)
+    return mass, center_of_mass, inertia
+
+
 def make_inertial_dict(root, msg):
     """      
     Parameters
@@ -101,29 +135,30 @@ def make_inertial_dict(root, msg):
         Tell the status
     """
     # Get component properties.      
-    allOccs = root.occurrences
+    allOccs = utils.get_link_occurrences(root)
     inertial_dict = {}
     
     for occs in allOccs:
         # Skip the root component.
         occs_dict = {}
-        prop = occs.getPhysicalProperties(adsk.fusion.CalculationAccuracy.VeryHighCalculationAccuracy)
+        accuracy = adsk.fusion.CalculationAccuracy.VeryHighCalculationAccuracy
+        inertial = get_direct_inertial(occs, accuracy)
+        if inertial is None:
+            msg = utils.occurrence_link_name(occs) + ' does not have direct physical geometry.'
+            break
         
-        occs_dict['name'] = re.sub('[ :()]', '_', occs.name)
+        occs_dict['name'] = utils.occurrence_link_name(occs)
 
-        mass = prop.mass  # kg
+        mass, center_of_mass, inertia = inertial
         occs_dict['mass'] = mass
-        center_of_mass = [_/100.0 for _ in prop.centerOfMass.asArray()] ## cm to m
         occs_dict['center_of_mass'] = center_of_mass
 
         # https://help.autodesk.com/view/fusion360/ENU/?guid=GUID-ce341ee6-4490-11e5-b25b-f8b156d7cd97
-        (_, xx, yy, zz, xy, yz, xz) = prop.getXYZMomentsOfInertia()
-        moment_inertia_world = [_ / 10000.0 for _ in [xx, yy, zz, xy, yz, xz] ] ## kg / cm^2 -> kg/m^2
-        occs_dict['inertia'] = utils.origin2center_of_mass(moment_inertia_world, center_of_mass, mass)
+        occs_dict['inertia'] = inertia
         
         if occs.component.name == 'base_link':
             inertial_dict['base_link'] = occs_dict
         else:
-            inertial_dict[re.sub('[ :()]', '_', occs.name)] = occs_dict
+            inertial_dict[utils.occurrence_link_name(occs)] = occs_dict
 
     return inertial_dict, msg

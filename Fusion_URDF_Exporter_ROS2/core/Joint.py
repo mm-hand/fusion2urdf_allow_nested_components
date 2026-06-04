@@ -124,7 +124,7 @@ def make_joints_dict(root, msg):
 
     joints_dict = {}
     
-    for joint in root.joints:
+    for joint in utils.get_all_joints(root):
         joint_dict = {}
         joint_type = joint_type_list[joint.jointMotion.jointType]
         joint_dict['type'] = joint_type
@@ -169,11 +169,20 @@ def make_joints_dict(root, msg):
         elif joint_type == 'fixed':
             pass
         
-        if joint.occurrenceTwo.component.name == 'base_link':
+        parent_occ = utils.resolve_link_occurrence(joint.occurrenceTwo)
+        child_occ = utils.resolve_link_occurrence(joint.occurrenceOne)
+        if parent_occ is None or child_occ is None:
+            msg = joint.name + ' connects to an assembly that contains multiple link components. Please create the joint on a component with geometry and try again.'
+            break
+        if utils.occurrence_link_name(parent_occ) == utils.occurrence_link_name(child_occ):
+            msg = joint.name + ' connects a link to itself. Please check Component1/Component2 for this joint.'
+            break
+
+        if parent_occ.component.name == 'base_link':
             joint_dict['parent'] = 'base_link'
         else:
-            joint_dict['parent'] = re.sub('[ :()]', '_', joint.occurrenceTwo.name)
-        joint_dict['child'] = re.sub('[ :()]', '_', joint.occurrenceOne.name)
+            joint_dict['parent'] = utils.occurrence_link_name(parent_occ)
+        joint_dict['child'] = utils.occurrence_link_name(child_occ)
         
         
         #There seem to be a problem with geometryOrOriginTwo. To calcualte the correct orogin of the generated stl files following approach was used.
