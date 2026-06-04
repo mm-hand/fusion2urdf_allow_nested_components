@@ -10,7 +10,7 @@ from xml.etree.ElementTree import Element, SubElement
 from . import Link, Joint, launch_templates
 from ..utils import utils
 
-def write_link_urdf(joints_dict, repo, links_xyz_dict, file_name, inertial_dict):
+def write_link_urdf(joints_dict, repo, links_xyz_dict, file_name, inertial_dict, mesh_path_prefix=None):
     """
     Write links information into urdf "repo/file_name"
 
@@ -27,6 +27,8 @@ def write_link_urdf(joints_dict, repo, links_xyz_dict, file_name, inertial_dict)
         urdf full path
     inertial_dict:
         information of the each inertial
+    mesh_path_prefix:
+        optional mesh path prefix used by plain URDF output
 
     Note
     ----------
@@ -36,10 +38,14 @@ def write_link_urdf(joints_dict, repo, links_xyz_dict, file_name, inertial_dict)
     with open(file_name, mode='a') as f:
         # for base_link
         center_of_mass = inertial_dict['base_link']['center_of_mass']
+        mesh_filename = None
+        if mesh_path_prefix is not None:
+            mesh_filename = mesh_path_prefix + 'base_link.stl'
         link = Link.Link(name='base_link', xyz=[0,0,0],
             center_of_mass=center_of_mass, repo=repo,
             mass=inertial_dict['base_link']['mass'],
-            inertia_tensor=inertial_dict['base_link']['inertia'])
+            inertia_tensor=inertial_dict['base_link']['inertia'],
+            mesh_filename=mesh_filename)
         links_xyz_dict[link.name] = link.xyz
         link.make_link_xml()
         f.write(link.link_xml)
@@ -51,12 +57,16 @@ def write_link_urdf(joints_dict, repo, links_xyz_dict, file_name, inertial_dict)
             name = joints_dict[joint]['child']
             if name in written_links:
                 continue
+            mesh_filename = None
+            if mesh_path_prefix is not None:
+                mesh_filename = mesh_path_prefix + name + '.stl'
             center_of_mass = \
                 [ i-j for i, j in zip(inertial_dict[name]['center_of_mass'], joints_dict[joint]['xyz'])]
             link = Link.Link(name=name, xyz=joints_dict[joint]['xyz'],\
                 center_of_mass=center_of_mass,\
                 repo=repo, mass=inertial_dict[name]['mass'],\
-                inertia_tensor=inertial_dict[name]['inertia'])
+                inertia_tensor=inertial_dict[name]['inertia'],
+                mesh_filename=mesh_filename)
             links_xyz_dict[link.name] = link.xyz
             link.make_link_xml()
             f.write(link.link_xml)
@@ -161,6 +171,26 @@ def write_urdf_sim(joints_dict, links_xyz_dict, inertial_dict, package_name, rob
         f.write('\n')
 
     write_link_urdf(joints_dict, repo, links_xyz_dict, file_name, inertial_dict)
+    write_joint_urdf(joints_dict, repo, links_xyz_dict, file_name)
+    write_gazebo_endtag(file_name)
+
+
+def write_plain_urdf(joints_dict, links_xyz_dict, inertial_dict, package_name, robot_name, save_dir):
+    try: os.mkdir(save_dir + '/urdf')
+    except: pass
+
+    file_name = save_dir + '/urdf/' + robot_name + '.urdf'
+    repo = package_name + '/meshes/'
+    with open(file_name, mode='w') as f:
+        f.write('<?xml version="1.0" ?>\n')
+        f.write('<robot name="{}">\n'.format(robot_name))
+        f.write('\n')
+        f.write('<material name="silver">\n')
+        f.write('  <color rgba="0.700 0.700 0.700 1.000"/>\n')
+        f.write('</material>\n')
+        f.write('\n')
+
+    write_link_urdf(joints_dict, repo, links_xyz_dict, file_name, inertial_dict, mesh_path_prefix='../meshes/')
     write_joint_urdf(joints_dict, repo, links_xyz_dict, file_name)
     write_gazebo_endtag(file_name)
 

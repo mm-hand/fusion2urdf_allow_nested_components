@@ -101,6 +101,7 @@ def run(context):
             # --------------------
             # Generate URDF
             Write.write_urdf_sim(joints_dict, links_xyz_dict, inertial_dict, package_name, robot_name, save_dir)
+            Write.write_plain_urdf(joints_dict, {}, inertial_dict, package_name, robot_name, save_dir)
             Write.write_materials_xacro(joints_dict, links_xyz_dict, inertial_dict, package_name, robot_name, save_dir)
             Write.write_ros2control_xacro(joints_dict, links_xyz_dict, inertial_dict, package_name, robot_name, save_dir)
             Write.write_gazebo_sim_xacro(joints_dict, links_xyz_dict, inertial_dict, package_name, robot_name, save_dir)
@@ -117,7 +118,7 @@ def run(context):
             copied_occs = utils.copy_occs(root)
             utils.export_stl(design, save_dir, copied_occs)
 
-            success_msg = 'Successfully created URDF file and launch file for Gazebo Harmonic'
+            success_msg = 'Successfully created xacro, plain URDF, and launch file for Gazebo Harmonic'
             ui.messageBox(success_msg, title)
 
         else:
@@ -148,6 +149,7 @@ def run(context):
             # --------------------
             # Generate URDF
             Write.write_urdf(joints_dict, links_xyz_dict, inertial_dict, package_name, robot_name, save_dir)
+            Write.write_plain_urdf(joints_dict, {}, inertial_dict, package_name, robot_name, save_dir)
             Write.write_materials_xacro(joints_dict, links_xyz_dict, inertial_dict, package_name, robot_name, save_dir)
             Write.write_transmissions_xacro(joints_dict, links_xyz_dict, inertial_dict, package_name, robot_name, save_dir)
             Write.write_gazebo_xacro(joints_dict, links_xyz_dict, inertial_dict, package_name, robot_name, save_dir)
@@ -163,7 +165,7 @@ def run(context):
             # Generate STl files
             copied_occs = utils.copy_occs(root)
             utils.export_stl(design, save_dir, copied_occs)
-            success_msg = 'Successfully created URDF file and launch file for Gazebo Classic'
+            success_msg = 'Successfully created xacro, plain URDF, and launch file for Gazebo Classic'
             ui.messageBox(success_msg, title)
 
 
