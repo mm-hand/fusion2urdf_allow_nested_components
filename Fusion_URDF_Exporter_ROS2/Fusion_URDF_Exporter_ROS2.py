@@ -97,6 +97,7 @@ def run(context):
                 return 0
 
             links_xyz_dict = {}
+            occurrence_records = utils.get_occurrence_debug_records(root)
 
             # --------------------
             # Generate URDF
@@ -116,7 +117,16 @@ def run(context):
 
             # Generate STl files
             copied_occs = utils.copy_occs(root)
-            utils.export_stl(design, save_dir, copied_occs)
+            mesh_export_results = utils.export_stl(design, save_dir, copied_occs)
+            Write.write_debug_export_graph(root, joints_dict, save_dir, mesh_export_results, occurrence_records)
+            mesh_export_failures = utils.get_mesh_export_failures(mesh_export_results)
+            if mesh_export_failures:
+                failed_links = '\n'.join([
+                    '{}: {}'.format(result.get('link_name'), result.get('error'))
+                    for result in mesh_export_failures
+                ])
+                ui.messageBox('Some mesh files were not exported:\n\n' + failed_links + '\n\nSee debug_export_graph.txt for details.', title)
+                return 0
 
             success_msg = 'Successfully created xacro, plain URDF, and launch file for Gazebo Harmonic'
             ui.messageBox(success_msg, title)
@@ -145,6 +155,7 @@ def run(context):
                 return 0
 
             links_xyz_dict = {}
+            occurrence_records = utils.get_occurrence_debug_records(root)
 
             # --------------------
             # Generate URDF
@@ -164,7 +175,16 @@ def run(context):
 
             # Generate STl files
             copied_occs = utils.copy_occs(root)
-            utils.export_stl(design, save_dir, copied_occs)
+            mesh_export_results = utils.export_stl(design, save_dir, copied_occs)
+            Write.write_debug_export_graph(root, joints_dict, save_dir, mesh_export_results, occurrence_records)
+            mesh_export_failures = utils.get_mesh_export_failures(mesh_export_results)
+            if mesh_export_failures:
+                failed_links = '\n'.join([
+                    '{}: {}'.format(result.get('link_name'), result.get('error'))
+                    for result in mesh_export_failures
+                ])
+                ui.messageBox('Some mesh files were not exported:\n\n' + failed_links + '\n\nSee debug_export_graph.txt for details.', title)
+                return 0
             success_msg = 'Successfully created xacro, plain URDF, and launch file for Gazebo Classic'
             ui.messageBox(success_msg, title)
 

@@ -411,6 +411,109 @@ def write_gazebo_sim_xacro(joints_dict, links_xyz_dict, inertial_dict, package_n
         f.write('</robot>\n')
 
 
+def write_debug_export_graph(root, joints_dict, save_dir, mesh_export_results=None, occurrence_records=None):
+    """
+    Write a diagnostic graph for debugging Fusion occurrence and joint export.
+    """
+    file_name = os.path.join(save_dir, 'debug_export_graph.txt')
+    parent_map = None
+    if occurrence_records is None:
+        parent_map = utils.get_occurrence_parent_map(root)
+    mesh_results_by_link = {}
+    for result in mesh_export_results or []:
+        mesh_results_by_link[result.get('link_name')] = result
+
+    def safe_occ_name(occ):
+        if occ is None:
+            return 'None'
+        try:
+            return occ.fullPathName
+        except:
+            return occ.name
+
+    def safe_component_name(occ):
+        try:
+            return occ.component.name
+        except:
+            return 'None'
+
+    def safe_value(value):
+        if value is None:
+            return 'None'
+        if isinstance(value, list):
+            return '[' + ', '.join([safe_value(i) for i in value]) + ']'
+        return str(value)
+
+    with open(file_name, mode='w') as f:
+        f.write('Fusion URDF export debug graph\n')
+        f.write('\n')
+        f.write('occurrences:\n')
+        if occurrence_records is None:
+            occurrence_records = []
+            for occ in utils.get_all_occurrences(root):
+                parent = parent_map.get(utils.occurrence_key(occ))
+                occurrence_records.append({
+                    'fullPathName': safe_occ_name(occ),
+                    'component_name': safe_component_name(occ),
+                    'occurrence_name': getattr(occ, 'name', 'None'),
+                    'link_name': utils.occurrence_link_name(occ),
+                    'parent_occurrence': safe_occ_name(parent),
+                    'has_direct_bodies': utils.occurrence_has_bodies(occ),
+                    'body_count': utils.occurrence_body_count(occ),
+                })
+
+        for occ in occurrence_records:
+            mesh_result = mesh_results_by_link.get(occ.get('link_name'))
+            f.write('- fullPathName: {}\n'.format(occ.get('fullPathName')))
+            f.write('  component.name: {}\n'.format(occ.get('component_name')))
+            f.write('  occurrence.name: {}\n'.format(occ.get('occurrence_name')))
+            f.write('  link_name: {}\n'.format(occ.get('link_name')))
+            f.write('  parent occurrence: {}\n'.format(occ.get('parent_occurrence')))
+            f.write('  has direct bodies: {}\n'.format(occ.get('has_direct_bodies')))
+            f.write('  body count: {}\n'.format(occ.get('body_count')))
+            f.write('  occurrence transform: {}\n'.format(safe_value(occ.get('transform'))))
+            if mesh_result is not None:
+                f.write('  mesh expected: True\n')
+                f.write('  expected mesh path: {}\n'.format(mesh_result.get('expected_mesh_path')))
+                f.write('  copied body count: {}\n'.format(mesh_result.get('copied_body_count')))
+                f.write('  exported mesh exists: {}\n'.format(mesh_result.get('exported')))
+                f.write('  mesh export error: {}\n'.format(mesh_result.get('error')))
+            else:
+                f.write('  mesh expected: False\n')
+            f.write('\n')
+
+        f.write('joints:\n')
+        for joint_name in joints_dict:
+            joint = joints_dict[joint_name]
+            debug = joint.get('debug', {})
+            f.write('- joint name: {}\n'.format(debug.get('joint_name', joint_name)))
+            f.write('  unique exported joint name: {}\n'.format(joint_name))
+            f.write('  source: {}\n'.format(debug.get('source', 'unknown')))
+            f.write('  occurrenceOne: {}\n'.format(debug.get('occurrence_one', 'None')))
+            f.write('  occurrenceTwo: {}\n'.format(debug.get('occurrence_two', 'None')))
+            f.write('  resolved parent link: {}\n'.format(joint.get('parent')))
+            f.write('  resolved child link: {}\n'.format(joint.get('child')))
+            f.write('  joint type: {}\n'.format(joint.get('type')))
+            f.write('  raw axis from Fusion: {}\n'.format(safe_value(debug.get('raw_axis'))))
+            f.write('  raw origin one: {}\n'.format(safe_value(debug.get('raw_origin_one'))))
+            f.write('  raw origin two: {}\n'.format(safe_value(debug.get('raw_origin_two'))))
+            f.write('  legacy origin: {}\n'.format(safe_value(debug.get('legacy_origin'))))
+            f.write('  origin one transformed: {}\n'.format(safe_value(debug.get('origin_one_transformed'))))
+            f.write('  origin two transformed: {}\n'.format(safe_value(debug.get('origin_two_transformed'))))
+            f.write('  context origin transformed: {}\n'.format(safe_value(debug.get('context_origin_transformed'))))
+            f.write('  anchored origin transformed: {}\n'.format(safe_value(debug.get('anchored_origin_transformed'))))
+            f.write('  parent translation: {}\n'.format(safe_value(debug.get('parent_translation'))))
+            f.write('  parent relative origin: {}\n'.format(safe_value(debug.get('parent_relative_origin'))))
+            f.write('  origin strategy: {}\n'.format(debug.get('origin_strategy', 'unknown')))
+            f.write('  context occurrence: {}\n'.format(debug.get('context_occurrence', 'None')))
+            f.write('  context occurrence transform: {}\n'.format(safe_value(debug.get('context_occurrence_transform'))))
+            f.write('  occurrenceOne transform: {}\n'.format(safe_value(debug.get('occurrence_one_transform'))))
+            f.write('  occurrenceTwo transform: {}\n'.format(safe_value(debug.get('occurrence_two_transform'))))
+            f.write('  exported xyz: {}\n'.format(safe_value(joint.get('xyz'))))
+            f.write('  exported axis: {}\n'.format(safe_value(joint.get('axis'))))
+            f.write('\n')
+
+
 
 def write_display_launch(package_name, robot_name, save_dir):
     """

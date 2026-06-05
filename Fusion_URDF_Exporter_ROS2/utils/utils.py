@@ -20,6 +20,24 @@ def sanitize_name(name):
     return re.sub('[^A-Za-z0-9_]', '_', name).strip('_')
 
 
+def make_unique_name(name, used_names):
+    """
+    Return a sanitized name that is unique within used_names.
+    """
+    base_name = sanitize_name(name)
+    if not base_name:
+        base_name = 'unnamed'
+
+    unique_name = base_name
+    index = 2
+    while unique_name in used_names:
+        unique_name = '{}_{}'.format(base_name, index)
+        index += 1
+
+    used_names.add(unique_name)
+    return unique_name
+
+
 def collection_to_list(collection):
     """
     Convert Fusion API collections to ordinary Python lists.
@@ -135,6 +153,81 @@ def get_all_occurrences(root):
     return occs
 
 
+def occurrence_key(occ):
+    """
+    Return a stable key for mapping an occurrence during one export run.
+    """
+    try:
+        return occ.entityToken
+    except:
+        pass
+    try:
+        return occ.fullPathName
+    except:
+        return occ.name
+
+
+def get_occurrence_parent_map(root):
+    """
+    Return a map from occurrence key to its direct parent occurrence.
+    """
+    parent_map = {}
+
+    def walk(occ, parent):
+        parent_map[occurrence_key(occ)] = parent
+        for child in get_child_occurrences(occ):
+            walk(child, occ)
+
+    for occ in root.occurrences:
+        walk(occ, None)
+
+    return parent_map
+
+
+def get_parent_link_occurrence(occ, parent_map):
+    """
+    Return the nearest ancestor occurrence that is exported as a URDF link.
+    """
+    parent = parent_map.get(occurrence_key(occ))
+    while parent is not None:
+        if occurrence_has_bodies(parent):
+            return parent
+        parent = parent_map.get(occurrence_key(parent))
+    return None
+
+
+def get_occurrence_debug_records(root):
+    """
+    Capture occurrence debug data before temporary export components rename the
+    original assembly.
+    """
+    parent_map = get_occurrence_parent_map(root)
+    records = []
+
+    def safe_occ_name(occ):
+        if occ is None:
+            return 'None'
+        try:
+            return occ.fullPathName
+        except:
+            return occ.name
+
+    for occ in get_all_occurrences(root):
+        parent = parent_map.get(occurrence_key(occ))
+        records.append({
+            'key': occurrence_key(occ),
+            'fullPathName': safe_occ_name(occ),
+            'component_name': occ.component.name,
+            'occurrence_name': getattr(occ, 'name', 'None'),
+            'link_name': occurrence_link_name(occ),
+            'parent_occurrence': safe_occ_name(parent),
+            'has_direct_bodies': occurrence_has_bodies(occ),
+            'body_count': occurrence_body_count(occ),
+            'transform': occ.transform.asArray(),
+        })
+    return records
+
+
 def get_link_occurrences_under(occ):
     """
     Return link occurrences under a specific occurrence.
@@ -208,45 +301,64 @@ def resolve_link_occurrence(occ):
     return None
 
 
-def get_all_joints(root):
+def get_all_joint_records(root):
     """
-    Collect joints from the root and nested components.
+    Collect joints from the root and nested components with their occurrence
+    context.
     """
-    joints = []
+    joint_records = []
     seen = set()
 
-    def add_joint(joint):
+    def add_joint(joint, context_occ=None):
+        contextual_joint = joint
+        context_key = 'root'
+        if context_occ is not None:
+            context_key = occurrence_key(context_occ)
+            try:
+                contextual_joint = joint.createForAssemblyContext(context_occ)
+            except:
+                contextual_joint = joint
+
         try:
-            key = joint.entityToken
+            key = context_key + '|' + contextual_joint.entityToken
         except:
-            key = joint.name
+            key = context_key + '|' + contextual_joint.name
         if key not in seen:
             seen.add(key)
-            joints.append(joint)
+            joint_records.append({
+                'joint': contextual_joint,
+                'context_occurrence': context_occ,
+            })
 
-    def add_joints_from_component(component):
+    def add_joints_from_component(component, context_occ=None):
         try:
             for joint in component.joints:
-                add_joint(joint)
+                add_joint(joint, context_occ)
         except:
             pass
 
     add_joints_from_component(root)
     for occ in get_all_occurrences(root):
-        add_joints_from_component(occ.component)
+        add_joints_from_component(occ.component, occ)
 
-    return joints
+    return joint_records
+
+
+def get_all_joints(root):
+    """
+    Collect joints from the root and nested components.
+    """
+    return [record['joint'] for record in get_all_joint_records(root)]
 
 
 def copy_occs(root):
     """
     duplicate all link components
     """
-    def copy_body(allOccs, occs):
+    def copy_body(allOccs, occs, link_name):
         """
         copy the old occs to new component
         """
-
         bodies = get_direct_bodies(occs)
         transform = adsk.core.Matrix3D.create()
 
@@ -258,20 +370,47 @@ def copy_occs(root):
             occs.component.name = 'old_component'
             new_occs.component.name = 'base_link'
         else:
-            new_occs.component.name = occurrence_link_name(occs)
+            new_occs.component.name = link_name
         new_occs = allOccs.item((allOccs.count-1))
+        copied_body_count = 0
+        copy_errors = []
         for body in bodies:
-            body.copyToComponent(new_occs)
-        return new_occs
+            try:
+                body.copyToComponent(new_occs)
+                copied_body_count += 1
+            except Exception as e:
+                copy_errors.append(str(e))
+        return {
+            'occurrence': new_occs,
+            'link_name': link_name,
+            'source_full_path': safe_full_path(occs),
+            'source_body_count': len(bodies),
+            'copied_body_count': copied_body_count,
+            'copy_errors': copy_errors,
+        }
+
+    def safe_full_path(occ):
+        try:
+            return occ.fullPathName
+        except:
+            return occ.name
 
     allOccs = root.occurrences
     oldOccs = []
     copied_occs = []
-    coppy_list = get_link_occurrences(root)
-    for occs in coppy_list:
-        if occurrence_body_count(occs) > 0:
-            copied_occs.append(copy_body(allOccs, occs))
-            oldOccs.append(occs)
+    copy_records = []
+    for occs in get_link_occurrences(root):
+        body_count = occurrence_body_count(occs)
+        if body_count > 0:
+            copy_records.append({
+                'occurrence': occs,
+                'link_name': occurrence_link_name(occs),
+            })
+
+    for record in copy_records:
+        occs = record['occurrence']
+        copied_occs.append(copy_body(allOccs, occs, record['link_name']))
+        oldOccs.append(occs)
 
     for occs in oldOccs:
         occs.component.name = 'old_component'
@@ -299,20 +438,52 @@ def export_stl(design, save_dir, occurrences):
     except: pass
     scriptDir = save_dir + '/meshes'
     # export the occurrence one by one in the component to a specified file
-    for occ in occurrences:
-        if 'old_component' not in occ.component.name:
-            try:
-                print(occ.component.name)
-                fileName = scriptDir + "/" + occ.component.name
-                # create stl exportOptions
-                stlExportOptions = exportMgr.createSTLExportOptions(occ, fileName)
-                stlExportOptions.sendToPrintUtility = False
-                stlExportOptions.isBinaryFormat = True
-                # options are .MeshRefinementLow .MeshRefinementMedium .MeshRefinementHigh
-                stlExportOptions.meshRefinement = adsk.fusion.MeshRefinementSettings.MeshRefinementLow
-                exportMgr.execute(stlExportOptions)
-            except:
-                print('Component ' + occ.component.name + 'has something wrong.')
+    results = []
+    for item in occurrences:
+        occ = item['occurrence']
+        link_name = item['link_name']
+        expected_path = os.path.join(scriptDir, link_name + '.stl')
+        result = {
+            'link_name': link_name,
+            'source_full_path': item.get('source_full_path'),
+            'source_body_count': item.get('source_body_count', 0),
+            'copied_body_count': item.get('copied_body_count', 0),
+            'expected_mesh_path': expected_path,
+            'exported': False,
+            'error': None,
+        }
+        if item.get('copy_errors'):
+            result['error'] = '; '.join(item['copy_errors'])
+            results.append(result)
+            continue
+
+        if result['copied_body_count'] == 0:
+            result['error'] = 'No bodies were copied to the export component.'
+            results.append(result)
+            continue
+
+        try:
+            print(link_name)
+            fileName = scriptDir + "/" + link_name
+            # create stl exportOptions
+            stlExportOptions = exportMgr.createSTLExportOptions(occ, fileName)
+            stlExportOptions.sendToPrintUtility = False
+            stlExportOptions.isBinaryFormat = True
+            # options are .MeshRefinementLow .MeshRefinementMedium .MeshRefinementHigh
+            stlExportOptions.meshRefinement = adsk.fusion.MeshRefinementSettings.MeshRefinementLow
+            exportMgr.execute(stlExportOptions)
+            result['exported'] = os.path.exists(expected_path)
+            if not result['exported']:
+                result['error'] = 'Expected mesh file was not created.'
+        except Exception as e:
+            result['error'] = str(e)
+            print('Component ' + link_name + ' has something wrong.')
+        results.append(result)
+    return results
+
+
+def get_mesh_export_failures(mesh_export_results):
+    return [result for result in mesh_export_results if not result.get('exported')]
 
 
 def file_dialog(ui):
@@ -379,11 +550,6 @@ def create_package(package_name, save_dir, package_dir):
 
     try: os.mkdir(save_dir + '/config')
     except: pass
-
-    try: os.mkdir(save_dir + '/' +package_name)
-    except: pass
-    with open(os.path.join(save_dir, package_name, '__init__.py'), 'w'):
-        pass
 
     try: os.mkdir(save_dir + '/resource')
     except: pass
