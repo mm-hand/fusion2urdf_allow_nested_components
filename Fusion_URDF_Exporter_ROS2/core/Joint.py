@@ -178,6 +178,132 @@ def make_joints_dict(root, msg):
             current = parent_map.get(utils.occurrence_key(current))
         return ancestors
 
+    def component_name(occ):
+        try:
+            return occ.component.name
+        except:
+            return ''
+
+    def occurrence_translation(occ):
+        try:
+            return occ.transform.translation.asArray()
+        except:
+            return None
+
+    def vector_add(v1, v2):
+        if v1 is None or v2 is None:
+            return None
+        return [v1[i] + v2[i] for i in range(3)]
+
+    def vector_sub(v1, v2):
+        if v1 is None or v2 is None:
+            return None
+        return [v1[i] - v2[i] for i in range(3)]
+
+    def vector_norm(v):
+        if v is None:
+            return None
+        return sum([value * value for value in v]) ** 0.5
+
+    def vector_diff_norm(v1, v2):
+        delta = vector_sub(v1, v2)
+        return vector_norm(delta)
+
+    def is_reasonable_parent_relative_origin(v):
+        norm = vector_norm(v)
+        if norm is None:
+            return False
+        return norm > 0.05 and norm < 5.0
+
+    def group_key_text(group_key):
+        if group_key is None:
+            return None
+        return '{}->{}'.format(group_key[0], group_key[1])
+
+    def joint_motion_type(joint):
+        try:
+            return joint_type_list[joint.jointMotion.jointType]
+        except:
+            return 'unknown'
+
+    def is_four_finger_aa_joint(joint, context_occ, parent_occ, child_occ):
+        return (
+            joint_motion_type(joint) != 'fixed' and
+            context_occ is None and
+            component_name(parent_occ) == 'finger_base' and
+            component_name(child_occ) == 'abduction_adduction_link'
+        )
+
+    def is_thumb_aa_joint(parent_occ, child_occ, joint_dict):
+        return (
+            joint_dict.get('type') != 'fixed' and
+            joint_dict.get('parent') != 'base_link' and
+            component_name(parent_occ) != 'finger_base' and
+            component_name(child_occ) == 'abduction_adduction_link'
+        )
+
+    def get_link_frame_world_cm(link_name, fallback_occ=None, fallback_world=None):
+        if link_name in link_frame_world_cm:
+            return list(link_frame_world_cm[link_name])
+        translation = occurrence_translation(fallback_occ)
+        if translation is not None:
+            return translation
+        if fallback_world is not None:
+            return list(fallback_world)
+        return None
+
+    def build_four_finger_aa_templates():
+        groups = {}
+        for record in all_joint_records:
+            joint = record['joint']
+            context_occ = record.get('context_occurrence')
+            parent_occ = utils.resolve_link_occurrence(joint.occurrenceTwo)
+            child_occ = utils.resolve_link_occurrence(joint.occurrenceOne)
+            if parent_occ is None or child_occ is None:
+                continue
+            if not is_four_finger_aa_joint(joint, context_occ, parent_occ, child_occ):
+                continue
+
+            raw_origin_two = safe_origin(joint.geometryOrOriginTwo)
+            parent_translation = occurrence_translation(joint.occurrenceTwo)
+            parent_relative_origin = vector_sub(raw_origin_two, parent_translation)
+            if parent_relative_origin is None:
+                continue
+
+            group_key = (component_name(parent_occ), component_name(child_occ))
+            candidate = {
+                'joint_name': joint.name,
+                'occurrence_one': safe_occ_name(joint.occurrenceOne),
+                'occurrence_two': safe_occ_name(joint.occurrenceTwo),
+                'parent_relative_origin': parent_relative_origin,
+                'parent_relative_norm': vector_norm(parent_relative_origin),
+                'reasonable': is_reasonable_parent_relative_origin(parent_relative_origin),
+                'parent_translation': parent_translation,
+                'raw_origin_two': raw_origin_two,
+            }
+            groups.setdefault(group_key, []).append(candidate)
+
+        templates = {}
+        for group_key in groups:
+            candidates = sorted(
+                groups[group_key],
+                key=lambda item: (
+                    0 if item.get('reasonable') else 1,
+                    item.get('parent_relative_norm') if item.get('parent_relative_norm') is not None else 1e99,
+                )
+            )
+            if not candidates:
+                continue
+            templates[group_key] = {
+                'source': candidates[0],
+                'candidates': candidates,
+                'group_size': len(candidates),
+            }
+        return templates
+
+    link_frame_world_cm = {'base_link': [0.0, 0.0, 0.0]}
+    four_finger_aa_templates = build_four_finger_aa_templates()
+
     for record in all_joint_records:
         joint = record['joint']
         context_occ = record.get('context_occurrence')
@@ -274,6 +400,18 @@ def make_joints_dict(root, msg):
         anchored_origin_world = None
         parent_relative_origin = None
         parent_translation = None
+        parent_link_frame_world = None
+        child_link_frame_world = None
+        final_urdf_origin = None
+        origin_candidates = {}
+        template_relative_origin = None
+        template_world_origin = None
+        template_source_joint = None
+        template_group_key = None
+        template_group_size = 0
+        template_candidates = None
+        selection_reason = ''
+        origin_warning = ''
         origin_strategy = 'unknown'
 
         try:
@@ -306,36 +444,93 @@ def make_joints_dict(root, msg):
             if context_occ is not None:
                 context_anchor = context_anchors.get(utils.occurrence_key(context_occ))
 
-            if joint_dict['type'] != 'fixed' and context_occ is None and joint_dict['parent'] != 'base_link':
-                parent_relative_origin = [
-                    xyz_from_two_to_joint[i] - parent_translation[i]
-                    for i in range(3)
-                ]
+            parent_link_frame_world = get_link_frame_world_cm(
+                joint_dict['parent'],
+                fallback_occ=parent_occ,
+                fallback_world=parent_translation,
+            )
+            if joint_dict['type'] != 'fixed':
+                parent_relative_origin = vector_sub(xyz_from_two_to_joint, parent_translation)
+
+            parent_relative_world = vector_add(parent_link_frame_world, parent_relative_origin)
+
+            if joint_dict['type'] != 'fixed' and context_anchor is not None:
+                delta = vector_sub(xyz_from_two_to_joint, context_anchor['raw_origin'])
+                anchored_origin_world = vector_add(context_anchor['world_origin'], delta)
+
+            is_four_finger_aa = is_four_finger_aa_joint(joint, context_occ, parent_occ, child_occ)
+            if is_four_finger_aa:
+                template_group_key = (component_name(parent_occ), component_name(child_occ))
+                template_info = four_finger_aa_templates.get(template_group_key)
+                if template_info is not None:
+                    template_group_size = template_info.get('group_size', 0)
+                    template_candidates = template_info.get('candidates')
+                    template_source = template_info.get('source', {})
+                    template_relative_origin = template_source.get('parent_relative_origin')
+                    template_world_origin = vector_add(parent_link_frame_world, template_relative_origin)
+                    template_source_joint = template_source.get('joint_name')
+
+            origin_candidates = {
+                'legacy_origin': legacy_origin,
+                'raw_origin_two_as_world': xyz_from_two_to_joint,
+                'occurrence_one_transformed': origin_one_world,
+                'occurrence_two_transformed': origin_two_world,
+                'context_transformed': context_origin_world,
+                'raw_origin_two_parent_translation_relative': parent_relative_origin,
+                'parent_relative_world': parent_relative_world,
+                'anchored_delta_unrotated': anchored_origin_world,
+                'template_parent_relative': template_relative_origin,
+                'template_parent_relative_world': template_world_origin,
+            }
+
+            if (
+                joint_dict['type'] != 'fixed' and
+                is_four_finger_aa and
+                template_group_size > 1 and
+                template_world_origin is not None
+            ):
+                xyz_of_joint = template_world_origin
+                origin_strategy = 'template_parent_relative_external_aa'
+                if template_source_joint == joint.name:
+                    selection_reason = 'this repeated finger AA joint has the smallest parent-relative offset and is used as the template'
+                else:
+                    selection_reason = 'reuse repeated finger AA parent-relative template from {}'.format(template_source_joint)
+                template_delta_norm = vector_diff_norm(parent_relative_origin, template_relative_origin)
+                if template_delta_norm is not None and template_delta_norm > 0.1:
+                    origin_warning = 'own parent-relative origin differs from template by {:.6f} cm'.format(template_delta_norm)
+            elif joint_dict['type'] != 'fixed' and is_thumb_aa_joint(parent_occ, child_occ, joint_dict) and parent_relative_world is not None:
+                xyz_of_joint = parent_relative_world
+                origin_strategy = 'thumb_parent_relative_origin'
+                selection_reason = 'thumb abduction joint uses a thumb-specific parent-relative candidate instead of the four-finger template'
+            elif joint_dict['type'] != 'fixed' and context_occ is None and joint_dict['parent'] != 'base_link':
                 xyz_of_joint = xyz_from_two_to_joint
                 origin_strategy = 'raw_origin_two_parent_translation_relative'
+                selection_reason = 'external non-base joint uses Fusion raw origin two as the child link frame world position'
             elif joint_dict['type'] != 'fixed' and context_anchor is not None:
-                delta = [
-                    xyz_from_two_to_joint[i] - context_anchor['raw_origin'][i]
-                    for i in range(3)
-                ]
-                anchored_origin_world = [
-                    context_anchor['world_origin'][i] + delta[i]
-                    for i in range(3)
-                ]
                 xyz_of_joint = anchored_origin_world
                 origin_strategy = 'anchored_context_delta_unrotated'
+                selection_reason = 'context joint uses the unrotated raw delta from the previously selected context anchor'
             elif joint_dict['type'] != 'fixed' and context_origin_world is not None:
                 xyz_of_joint = context_origin_world
                 origin_strategy = 'context_occurrence_transformed'
+                selection_reason = 'context joint has no anchor yet, so raw origin two is transformed by the context occurrence'
             elif joint_dict['type'] != 'fixed':
                 xyz_of_joint = origin_two_world
                 origin_strategy = 'occurrence_two_transformed'
+                selection_reason = 'non-fixed joint uses occurrenceTwo transformed origin'
             else:
                 xyz_of_joint = legacy_origin
                 origin_strategy = 'legacy_fixed_joint'
+                selection_reason = 'fixed joint keeps the legacy Fusion origin rule'
 
 
             joint_dict['xyz'] = [round(i / 100.0, 6) for i in xyz_of_joint]  # converted to meter
+            child_link_frame_world = [value * 100.0 for value in joint_dict['xyz']]
+            if parent_link_frame_world is not None:
+                final_urdf_origin = [
+                    round((child_link_frame_world[i] - parent_link_frame_world[i]) / 100.0, 6)
+                    for i in range(3)
+                ]
 
         except:
             try:
@@ -345,7 +540,15 @@ def make_joints_dict(root, msg):
                     data = joint.geometryOrOriginTwo.origin.asArray()
                 legacy_origin = data
                 origin_strategy = 'legacy_fallback'
+                selection_reason = 'fallback to raw Fusion joint origin because the main origin strategy failed'
                 joint_dict['xyz'] = [round(i / 100.0, 6) for i in data]  # converted to meter
+                parent_link_frame_world = get_link_frame_world_cm(joint_dict['parent'], fallback_occ=parent_occ)
+                child_link_frame_world = [value * 100.0 for value in joint_dict['xyz']]
+                if parent_link_frame_world is not None:
+                    final_urdf_origin = [
+                        round((child_link_frame_world[i] - parent_link_frame_world[i]) / 100.0, 6)
+                        for i in range(3)
+                    ]
             except:
                 msg = joint.name + " doesn't have joint origin. Please set it and run again."
                 break
@@ -373,8 +576,20 @@ def make_joints_dict(root, msg):
             'context_origin_transformed': context_origin_world,
             'anchored_origin_transformed': anchored_origin_world,
             'parent_translation': parent_translation,
+            'parent_link_frame_world': parent_link_frame_world,
+            'child_link_frame_world': child_link_frame_world,
+            'final_urdf_origin': final_urdf_origin,
             'parent_relative_origin': parent_relative_origin,
             'origin_strategy': origin_strategy,
+            'selection_reason': selection_reason,
+            'origin_warning': origin_warning,
+            'origin_candidates': origin_candidates,
+            'template_group_key': group_key_text(template_group_key),
+            'template_group_size': template_group_size,
+            'template_source_joint': template_source_joint,
+            'template_candidates': template_candidates,
+            'template_parent_relative_origin': template_relative_origin,
+            'template_world_origin': template_world_origin,
             'context_occurrence': safe_occ_name(context_occ),
             'context_occurrence_transform': safe_transform(context_occ),
             'occurrence_one_transform': safe_transform(joint.occurrenceOne),
@@ -385,6 +600,7 @@ def make_joints_dict(root, msg):
 
         explicit_child_links.add(joint_dict['child'])
         joints_dict[joint_name] = joint_dict
+        link_frame_world_cm[joint_dict['child']] = [value * 100.0 for value in joint_dict['xyz']]
 
         try:
             for ancestor in ancestor_occurrences(joint.occurrenceOne):
@@ -422,6 +638,14 @@ def make_joints_dict(root, msg):
                 xyz = [round(i / 100.0, 6) for i in occ.transform.translation.asArray()]
             except:
                 xyz = [0.0, 0.0, 0.0]
+            child_link_frame_world = [value * 100.0 for value in xyz]
+            parent_link_frame_world = get_link_frame_world_cm(parent, fallback_occ=parent_occ)
+            final_urdf_origin = None
+            if parent_link_frame_world is not None:
+                final_urdf_origin = [
+                    round((child_link_frame_world[i] - parent_link_frame_world[i]) / 100.0, 6)
+                    for i in range(3)
+                ]
 
             joint_dict = {
                 'type': 'fixed',
@@ -451,8 +675,22 @@ def make_joints_dict(root, msg):
                 'context_origin_transformed': None,
                 'anchored_origin_transformed': None,
                 'parent_translation': None,
+                'parent_link_frame_world': parent_link_frame_world,
+                'child_link_frame_world': child_link_frame_world,
+                'final_urdf_origin': final_urdf_origin,
                 'parent_relative_origin': None,
                 'origin_strategy': 'implicit_fixed_occurrence_translation',
+                'selection_reason': 'implicit assembly hierarchy joint uses the child occurrence translation',
+                'origin_warning': '',
+                'origin_candidates': {
+                    'occurrence_translation': child_link_frame_world,
+                },
+                'template_group_key': None,
+                'template_group_size': 0,
+                'template_source_joint': None,
+                'template_candidates': None,
+                'template_parent_relative_origin': None,
+                'template_world_origin': None,
                 'context_occurrence': None,
                 'context_occurrence_transform': None,
                 'occurrence_one_transform': safe_transform(occ),
@@ -462,4 +700,5 @@ def make_joints_dict(root, msg):
             }
             explicit_child_links.add(child)
             joints_dict[joint_name] = joint_dict
+            link_frame_world_cm[child] = child_link_frame_world
     return joints_dict, msg

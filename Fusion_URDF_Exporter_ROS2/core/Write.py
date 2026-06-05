@@ -5,7 +5,7 @@ Created on Sun May 12 20:46:26 2019
 @author: syuntoku
 """
 
-import adsk, os
+import adsk, csv, os
 from xml.etree.ElementTree import Element, SubElement
 from . import Link, Joint, launch_templates
 from ..utils import utils
@@ -440,6 +440,11 @@ def write_debug_export_graph(root, joints_dict, save_dir, mesh_export_results=No
     def safe_value(value):
         if value is None:
             return 'None'
+        if isinstance(value, dict):
+            return '{' + ', '.join([
+                '{}: {}'.format(key, safe_value(value[key]))
+                for key in sorted(value.keys())
+            ]) + '}'
         if isinstance(value, list):
             return '[' + ', '.join([safe_value(i) for i in value]) + ']'
         return str(value)
@@ -503,8 +508,20 @@ def write_debug_export_graph(root, joints_dict, save_dir, mesh_export_results=No
             f.write('  context origin transformed: {}\n'.format(safe_value(debug.get('context_origin_transformed'))))
             f.write('  anchored origin transformed: {}\n'.format(safe_value(debug.get('anchored_origin_transformed'))))
             f.write('  parent translation: {}\n'.format(safe_value(debug.get('parent_translation'))))
+            f.write('  parent link frame world: {}\n'.format(safe_value(debug.get('parent_link_frame_world'))))
+            f.write('  child link frame world: {}\n'.format(safe_value(debug.get('child_link_frame_world'))))
+            f.write('  final URDF origin: {}\n'.format(safe_value(debug.get('final_urdf_origin'))))
             f.write('  parent relative origin: {}\n'.format(safe_value(debug.get('parent_relative_origin'))))
             f.write('  origin strategy: {}\n'.format(debug.get('origin_strategy', 'unknown')))
+            f.write('  selection reason: {}\n'.format(debug.get('selection_reason', '')))
+            f.write('  origin warning: {}\n'.format(debug.get('origin_warning', '')))
+            f.write('  origin candidates: {}\n'.format(safe_value(debug.get('origin_candidates'))))
+            f.write('  template group key: {}\n'.format(debug.get('template_group_key', 'None')))
+            f.write('  template group size: {}\n'.format(debug.get('template_group_size', 0)))
+            f.write('  template source joint: {}\n'.format(debug.get('template_source_joint', 'None')))
+            f.write('  template candidates: {}\n'.format(safe_value(debug.get('template_candidates'))))
+            f.write('  template parent relative origin: {}\n'.format(safe_value(debug.get('template_parent_relative_origin'))))
+            f.write('  template world origin: {}\n'.format(safe_value(debug.get('template_world_origin'))))
             f.write('  context occurrence: {}\n'.format(debug.get('context_occurrence', 'None')))
             f.write('  context occurrence transform: {}\n'.format(safe_value(debug.get('context_occurrence_transform'))))
             f.write('  occurrenceOne transform: {}\n'.format(safe_value(debug.get('occurrence_one_transform'))))
@@ -512,6 +529,98 @@ def write_debug_export_graph(root, joints_dict, save_dir, mesh_export_results=No
             f.write('  exported xyz: {}\n'.format(safe_value(joint.get('xyz'))))
             f.write('  exported axis: {}\n'.format(safe_value(joint.get('axis'))))
             f.write('\n')
+
+
+def write_debug_joint_origin_candidates(joints_dict, save_dir):
+    """
+    Write one CSV row per joint with all origin candidates and the selected
+    strategy. Values ending in _cm are Fusion centimeters; final_urdf_origin_m
+    is the exact origin written to URDF after link-frame subtraction.
+    """
+    file_name = os.path.join(save_dir, 'debug_joint_origin_candidates.csv')
+
+    def safe_value(value):
+        if value is None:
+            return ''
+        if isinstance(value, dict):
+            return '; '.join([
+                '{}={}'.format(key, safe_value(value[key]))
+                for key in sorted(value.keys())
+            ])
+        if isinstance(value, list):
+            return '[' + ', '.join([safe_value(i) for i in value]) + ']'
+        return str(value)
+
+    candidate_columns = [
+        'legacy_origin',
+        'raw_origin_two_as_world',
+        'occurrence_one_transformed',
+        'occurrence_two_transformed',
+        'context_transformed',
+        'raw_origin_two_parent_translation_relative',
+        'parent_relative_world',
+        'anchored_delta_unrotated',
+        'template_parent_relative',
+        'template_parent_relative_world',
+        'occurrence_translation',
+    ]
+    fieldnames = [
+        'joint_name',
+        'unique_exported_joint_name',
+        'source',
+        'joint_type',
+        'parent_link',
+        'child_link',
+        'selected_strategy',
+        'selection_reason',
+        'warning',
+        'parent_link_frame_world_cm',
+        'child_link_frame_world_cm',
+        'final_urdf_origin_m',
+        'exported_axis',
+        'raw_origin_one_cm',
+        'raw_origin_two_cm',
+        'parent_translation_cm',
+        'context_occurrence',
+        'template_group_key',
+        'template_group_size',
+        'template_source_joint',
+        'template_candidates_cm',
+    ] + [column + '_cm' for column in candidate_columns]
+
+    with open(file_name, mode='w', newline='') as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        writer.writeheader()
+        for joint_name in joints_dict:
+            joint = joints_dict[joint_name]
+            debug = joint.get('debug', {})
+            candidates = debug.get('origin_candidates', {}) or {}
+            row = {
+                'joint_name': safe_value(debug.get('joint_name', joint_name)),
+                'unique_exported_joint_name': safe_value(joint_name),
+                'source': safe_value(debug.get('source')),
+                'joint_type': safe_value(joint.get('type')),
+                'parent_link': safe_value(joint.get('parent')),
+                'child_link': safe_value(joint.get('child')),
+                'selected_strategy': safe_value(debug.get('origin_strategy')),
+                'selection_reason': safe_value(debug.get('selection_reason')),
+                'warning': safe_value(debug.get('origin_warning')),
+                'parent_link_frame_world_cm': safe_value(debug.get('parent_link_frame_world')),
+                'child_link_frame_world_cm': safe_value(debug.get('child_link_frame_world')),
+                'final_urdf_origin_m': safe_value(debug.get('final_urdf_origin')),
+                'exported_axis': safe_value(joint.get('axis')),
+                'raw_origin_one_cm': safe_value(debug.get('raw_origin_one')),
+                'raw_origin_two_cm': safe_value(debug.get('raw_origin_two')),
+                'parent_translation_cm': safe_value(debug.get('parent_translation')),
+                'context_occurrence': safe_value(debug.get('context_occurrence')),
+                'template_group_key': safe_value(debug.get('template_group_key')),
+                'template_group_size': safe_value(debug.get('template_group_size')),
+                'template_source_joint': safe_value(debug.get('template_source_joint')),
+                'template_candidates_cm': safe_value(debug.get('template_candidates')),
+            }
+            for column in candidate_columns:
+                row[column + '_cm'] = safe_value(candidates.get(column))
+            writer.writerow(row)
 
 
 

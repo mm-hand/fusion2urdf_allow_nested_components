@@ -64,7 +64,8 @@ def run(context):
             ui.messageBox('Fusion 360 -> ROS 2 URDF was canceled', title)
             return 0
 
-        save_dir = save_dir + '/' + package_name
+        if os.path.basename(os.path.normpath(save_dir)) != package_name:
+            save_dir = os.path.join(save_dir, package_name)
         try:
             os.mkdir(save_dir)
         except:
@@ -119,6 +120,7 @@ def run(context):
             copied_occs = utils.copy_occs(root)
             mesh_export_results = utils.export_stl(design, save_dir, copied_occs)
             Write.write_debug_export_graph(root, joints_dict, save_dir, mesh_export_results, occurrence_records)
+            Write.write_debug_joint_origin_candidates(joints_dict, save_dir)
             mesh_export_failures = utils.get_mesh_export_failures(mesh_export_results)
             if mesh_export_failures:
                 failed_links = '\n'.join([
@@ -177,6 +179,7 @@ def run(context):
             copied_occs = utils.copy_occs(root)
             mesh_export_results = utils.export_stl(design, save_dir, copied_occs)
             Write.write_debug_export_graph(root, joints_dict, save_dir, mesh_export_results, occurrence_records)
+            Write.write_debug_joint_origin_candidates(joints_dict, save_dir)
             mesh_export_failures = utils.get_mesh_export_failures(mesh_export_results)
             if mesh_export_failures:
                 failed_links = '\n'.join([
