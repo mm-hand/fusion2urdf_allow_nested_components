@@ -131,6 +131,16 @@ def make_joints_dict(root, msg):
             except:
                 return None
 
+    def safe_joint_origin(joint, one_or_two):
+        try:
+            if one_or_two == 'one':
+                obj = joint.geometryOrOriginOne
+            else:
+                obj = joint.geometryOrOriginTwo
+        except:
+            return None
+        return safe_origin(obj)
+
     def safe_transform(occ):
         try:
             return occ.transform.asArray()
@@ -209,6 +219,41 @@ def make_joints_dict(root, msg):
         delta = vector_sub(v1, v2)
         return vector_norm(delta)
 
+    # Experimental thumb-only correction:
+    # Fusion reports the thumb internal joint deltas in a local thumb frame that
+    # is not aligned with the root/world frame. The matrix below maps the raw
+    # thumb-chain delta vectors, in centimeters, into world-aligned deltas. It is
+    # intentionally limited to joints anchored at thumb_aa_joint so the four
+    # regular fingers keep the stable strategy that already works.
+    THUMB_FRAME_EXPERIMENT_ENABLED = True
+    THUMB_RAW_DELTA_TO_WORLD_MATRIX = [
+        [-0.383685, 0.072351, -0.920626],
+        [0.143261, -0.980193, -0.136738],
+        [-0.912284, -0.184354, 0.365720],
+    ]
+
+    def rotate_by_row_matrix(v, matrix):
+        if v is None or matrix is None:
+            return None
+        return [
+            v[0] * matrix[0][i] + v[1] * matrix[1][i] + v[2] * matrix[2][i]
+            for i in range(3)
+        ]
+
+    def is_thumb_internal_context_joint(joint_dict, context_anchor_joint):
+        if not THUMB_FRAME_EXPERIMENT_ENABLED:
+            return False
+        if context_anchor_joint != 'thumb_aa_joint':
+            return False
+        parent = joint_dict.get('parent', '')
+        child = joint_dict.get('child', '')
+        return (
+            'mmhand_thumb' in parent and
+            'mmhand_finger_5' in parent and
+            'mmhand_thumb' in child and
+            'mmhand_finger_5' in child
+        )
+
     def is_reasonable_parent_relative_origin(v):
         norm = vector_norm(v)
         if norm is None:
@@ -234,37 +279,61 @@ def make_joints_dict(root, msg):
             component_name(child_occ) == 'abduction_adduction_link'
         )
 
-    def is_thumb_aa_joint(parent_occ, child_occ, joint_dict):
+    def is_thumb_base_entry_joint(parent_occ, child_occ, joint_dict):
         return (
             joint_dict.get('type') != 'fixed' and
             joint_dict.get('parent') != 'base_link' and
-            component_name(parent_occ) != 'finger_base' and
+            component_name(parent_occ) == 'thumb_base' and
             component_name(child_occ) == 'abduction_adduction_link'
         )
 
     def get_link_frame_world_cm(link_name, fallback_occ=None, fallback_world=None):
+        value, _source = get_link_frame_world_cm_with_source(link_name, fallback_occ, fallback_world)
+        return value
+
+    def get_link_frame_world_cm_with_source(link_name, fallback_occ=None, fallback_world=None):
         if link_name in link_frame_world_cm:
-            return list(link_frame_world_cm[link_name])
+            return list(link_frame_world_cm[link_name]), 'cached_link_frame_world_from_previous_joint'
         translation = occurrence_translation(fallback_occ)
         if translation is not None:
-            return translation
+            return translation, 'fallback_occurrence_transform_translation'
         if fallback_world is not None:
-            return list(fallback_world)
-        return None
+            return list(fallback_world), 'fallback_supplied_world_position'
+        return None, 'unavailable'
+
+    def resolve_parent_link_occurrence(occ):
+        return utils.resolve_link_occurrence(occ)
+
+    def resolve_child_link_occurrence(occ):
+        return utils.resolve_link_occurrence(
+            occ,
+            preferred_component_names=['thumb_base', 'abduction_adduction_link'],
+        )
+
+    def link_resolution_reason(original_occ, resolved_occ):
+        if original_occ is None or resolved_occ is None:
+            return 'unresolved'
+        if utils.occurrence_key(original_occ) == utils.occurrence_key(resolved_occ):
+            return 'direct_link_occurrence'
+        if component_name(resolved_occ) == 'thumb_base':
+            return 'preferred_thumb_base_link'
+        if component_name(resolved_occ) == 'abduction_adduction_link':
+            return 'preferred_finger_entry_link'
+        return 'single_link_under_assembly'
 
     def build_four_finger_aa_templates():
         groups = {}
         for record in all_joint_records:
             joint = record['joint']
             context_occ = record.get('context_occurrence')
-            parent_occ = utils.resolve_link_occurrence(joint.occurrenceTwo)
-            child_occ = utils.resolve_link_occurrence(joint.occurrenceOne)
+            parent_occ = resolve_parent_link_occurrence(joint.occurrenceTwo)
+            child_occ = resolve_child_link_occurrence(joint.occurrenceOne)
             if parent_occ is None or child_occ is None:
                 continue
             if not is_four_finger_aa_joint(joint, context_occ, parent_occ, child_occ):
                 continue
 
-            raw_origin_two = safe_origin(joint.geometryOrOriginTwo)
+            raw_origin_two = safe_joint_origin(joint, 'two')
             parent_translation = occurrence_translation(joint.occurrenceTwo)
             parent_relative_origin = vector_sub(raw_origin_two, parent_translation)
             if parent_relative_origin is None:
@@ -355,8 +424,8 @@ def make_joints_dict(root, msg):
         elif joint_type == 'fixed':
             pass
         
-        parent_occ = utils.resolve_link_occurrence(joint.occurrenceTwo)
-        child_occ = utils.resolve_link_occurrence(joint.occurrenceOne)
+        parent_occ = resolve_parent_link_occurrence(joint.occurrenceTwo)
+        child_occ = resolve_child_link_occurrence(joint.occurrenceOne)
         if parent_occ is None or child_occ is None:
             msg = joint.name + ' connects to an assembly that contains multiple link components. Please create the joint on a component with geometry and try again.'
             break
@@ -388,6 +457,15 @@ def make_joints_dict(root, msg):
                 b[i] = a[0]*ex[i]+a[1]*ey[i]+a[2]*ez[i]+oo[i]
             return(b)
 
+        def rotate(M, a):
+            ex = [M[0],M[4],M[8]]
+            ey = [M[1],M[5],M[9]]
+            ez = [M[2],M[6],M[10]]
+            b = [0, 0, 0]
+            for i in range(3):
+                b[i] = a[0]*ex[i]+a[1]*ey[i]+a[2]*ez[i]
+            return(b)
+
 
         # Returns True if two arrays are element-wise equal within a tolerance
         def allclose(v1, v2, tol=1e-6):
@@ -403,6 +481,8 @@ def make_joints_dict(root, msg):
         parent_link_frame_world = None
         child_link_frame_world = None
         final_urdf_origin = None
+        anchored_origin_world_rotated_context = None
+        anchored_origin_world_rotated_parent = None
         origin_candidates = {}
         template_relative_origin = None
         template_world_origin = None
@@ -413,10 +493,25 @@ def make_joints_dict(root, msg):
         selection_reason = ''
         origin_warning = ''
         origin_strategy = 'unknown'
+        xyz_from_one_to_joint = None
+        xyz_from_two_to_joint = None
+        xyz_of_joint = None
+        parent_link_frame_source = None
+        child_link_frame_source = None
+        legacy_case_raw_origins_equal = None
+        legacy_case_raw_two_equals_occurrence_one_translation = None
+        context_anchor_joint = None
+        context_anchor_raw_origin = None
+        context_anchor_world_origin = None
+        context_delta = None
+        thumb_frame_experiment_delta = None
+        thumb_frame_experiment_world = None
+        template_delta_norm = None
+        origin_trace_error = ''
 
         try:
-            xyz_from_one_to_joint = safe_origin(joint.geometryOrOriginOne) # Relative Joint pos
-            xyz_from_two_to_joint = safe_origin(joint.geometryOrOriginTwo) # Relative Joint pos
+            xyz_from_one_to_joint = safe_joint_origin(joint, 'one') # Relative Joint pos
+            xyz_from_two_to_joint = safe_joint_origin(joint, 'two') # Relative Joint pos
             if xyz_from_one_to_joint is None or xyz_from_two_to_joint is None:
                 raise Exception('Missing joint origin')
             xyz_of_one            = joint.occurrenceOne.transform.translation.asArray() # Link origin
@@ -430,6 +525,8 @@ def make_joints_dict(root, msg):
         # Compose joint position
             case1 = allclose(xyz_from_two_to_joint, xyz_from_one_to_joint)
             case2 = allclose(xyz_from_two_to_joint, xyz_of_one)
+            legacy_case_raw_origins_equal = case1
+            legacy_case_raw_two_equals_occurrence_one_translation = case2
             if case1 or case2:
                 legacy_origin = xyz_from_two_to_joint
             else:
@@ -444,7 +541,7 @@ def make_joints_dict(root, msg):
             if context_occ is not None:
                 context_anchor = context_anchors.get(utils.occurrence_key(context_occ))
 
-            parent_link_frame_world = get_link_frame_world_cm(
+            parent_link_frame_world, parent_link_frame_source = get_link_frame_world_cm_with_source(
                 joint_dict['parent'],
                 fallback_occ=parent_occ,
                 fallback_world=parent_translation,
@@ -455,8 +552,30 @@ def make_joints_dict(root, msg):
             parent_relative_world = vector_add(parent_link_frame_world, parent_relative_origin)
 
             if joint_dict['type'] != 'fixed' and context_anchor is not None:
-                delta = vector_sub(xyz_from_two_to_joint, context_anchor['raw_origin'])
-                anchored_origin_world = vector_add(context_anchor['world_origin'], delta)
+                context_anchor_joint = context_anchor.get('joint_name')
+                context_anchor_raw_origin = context_anchor.get('raw_origin')
+                context_anchor_world_origin = context_anchor.get('world_origin')
+                context_delta = vector_sub(xyz_from_two_to_joint, context_anchor_raw_origin)
+                anchored_origin_world = vector_add(context_anchor_world_origin, context_delta)
+                if context_delta is not None and M_context is not None:
+                    anchored_origin_world_rotated_context = vector_add(
+                        context_anchor_world_origin,
+                        rotate(M_context, context_delta)
+                    )
+                if context_delta is not None and M_two is not None:
+                    anchored_origin_world_rotated_parent = vector_add(
+                        context_anchor_world_origin,
+                        rotate(M_two, context_delta)
+                    )
+                if is_thumb_internal_context_joint(joint_dict, context_anchor_joint):
+                    thumb_frame_experiment_delta = rotate_by_row_matrix(
+                        context_delta,
+                        THUMB_RAW_DELTA_TO_WORLD_MATRIX,
+                    )
+                    thumb_frame_experiment_world = vector_add(
+                        context_anchor_world_origin,
+                        thumb_frame_experiment_delta,
+                    )
 
             is_four_finger_aa = is_four_finger_aa_joint(joint, context_occ, parent_occ, child_occ)
             if is_four_finger_aa:
@@ -479,6 +598,10 @@ def make_joints_dict(root, msg):
                 'raw_origin_two_parent_translation_relative': parent_relative_origin,
                 'parent_relative_world': parent_relative_world,
                 'anchored_delta_unrotated': anchored_origin_world,
+                'anchored_context_delta_rotated': anchored_origin_world_rotated_context,
+                'anchored_parent_delta_rotated': anchored_origin_world_rotated_parent,
+                'anchored_thumb_frame_experiment': thumb_frame_experiment_world,
+                'thumb_frame_experiment_delta': thumb_frame_experiment_delta,
                 'template_parent_relative': template_relative_origin,
                 'template_parent_relative_world': template_world_origin,
             }
@@ -498,14 +621,18 @@ def make_joints_dict(root, msg):
                 template_delta_norm = vector_diff_norm(parent_relative_origin, template_relative_origin)
                 if template_delta_norm is not None and template_delta_norm > 0.1:
                     origin_warning = 'own parent-relative origin differs from template by {:.6f} cm'.format(template_delta_norm)
-            elif joint_dict['type'] != 'fixed' and is_thumb_aa_joint(parent_occ, child_occ, joint_dict) and parent_relative_world is not None:
-                xyz_of_joint = parent_relative_world
-                origin_strategy = 'thumb_parent_relative_origin'
-                selection_reason = 'thumb abduction joint uses a thumb-specific parent-relative candidate instead of the four-finger template'
+            elif joint_dict['type'] != 'fixed' and is_thumb_base_entry_joint(parent_occ, child_occ, joint_dict) and xyz_from_two_to_joint is not None:
+                xyz_of_joint = xyz_from_two_to_joint
+                origin_strategy = 'thumb_base_raw_origin_two_world_entry'
+                selection_reason = 'thumb_base entry joint uses Fusion raw origin two directly because Fusion reports this AA origin in world coordinates'
             elif joint_dict['type'] != 'fixed' and context_occ is None and joint_dict['parent'] != 'base_link':
                 xyz_of_joint = xyz_from_two_to_joint
                 origin_strategy = 'raw_origin_two_parent_translation_relative'
                 selection_reason = 'external non-base joint uses Fusion raw origin two as the child link frame world position'
+            elif joint_dict['type'] != 'fixed' and thumb_frame_experiment_world is not None:
+                xyz_of_joint = thumb_frame_experiment_world
+                origin_strategy = 'thumb_frame_experimental_rotated_delta'
+                selection_reason = 'thumb internal joint uses experimental raw-delta-to-world rotation anchored at thumb_aa_joint'
             elif joint_dict['type'] != 'fixed' and context_anchor is not None:
                 xyz_of_joint = anchored_origin_world
                 origin_strategy = 'anchored_context_delta_unrotated'
@@ -526,24 +653,27 @@ def make_joints_dict(root, msg):
 
             joint_dict['xyz'] = [round(i / 100.0, 6) for i in xyz_of_joint]  # converted to meter
             child_link_frame_world = [value * 100.0 for value in joint_dict['xyz']]
+            child_link_frame_source = 'selected_joint_world_origin_{}_converted_to_meters'.format(origin_strategy)
             if parent_link_frame_world is not None:
                 final_urdf_origin = [
                     round((child_link_frame_world[i] - parent_link_frame_world[i]) / 100.0, 6)
                     for i in range(3)
                 ]
 
-        except:
+        except Exception as e:
+            origin_trace_error = str(e)
             try:
-                if type(joint.geometryOrOriginTwo)==adsk.fusion.JointOrigin:
-                    data = joint.geometryOrOriginTwo.geometry.origin.asArray()
-                else:
-                    data = joint.geometryOrOriginTwo.origin.asArray()
+                data = safe_joint_origin(joint, 'two')
+                if data is None:
+                    raise Exception('Missing joint origin')
                 legacy_origin = data
                 origin_strategy = 'legacy_fallback'
                 selection_reason = 'fallback to raw Fusion joint origin because the main origin strategy failed'
                 joint_dict['xyz'] = [round(i / 100.0, 6) for i in data]  # converted to meter
-                parent_link_frame_world = get_link_frame_world_cm(joint_dict['parent'], fallback_occ=parent_occ)
+                xyz_of_joint = data
+                parent_link_frame_world, parent_link_frame_source = get_link_frame_world_cm_with_source(joint_dict['parent'], fallback_occ=parent_occ)
                 child_link_frame_world = [value * 100.0 for value in joint_dict['xyz']]
+                child_link_frame_source = 'legacy_fallback_raw_origin_two_converted_to_meters'
                 if parent_link_frame_world is not None:
                     final_urdf_origin = [
                         round((child_link_frame_world[i] - parent_link_frame_world[i]) / 100.0, 6)
@@ -564,12 +694,14 @@ def make_joints_dict(root, msg):
             'exported_joint_name': joint_name,
             'occurrence_one': safe_occ_name(joint.occurrenceOne),
             'occurrence_two': safe_occ_name(joint.occurrenceTwo),
+            'occurrence_one_resolution': link_resolution_reason(joint.occurrenceOne, child_occ),
+            'occurrence_two_resolution': link_resolution_reason(joint.occurrenceTwo, parent_occ),
             'resolved_parent_link': joint_dict['parent'],
             'resolved_child_link': joint_dict['child'],
             'joint_type': joint_dict['type'],
             'raw_axis': raw_axis,
-            'raw_origin_one': safe_origin(joint.geometryOrOriginOne),
-            'raw_origin_two': safe_origin(joint.geometryOrOriginTwo),
+            'raw_origin_one': xyz_from_one_to_joint,
+            'raw_origin_two': xyz_from_two_to_joint,
             'legacy_origin': legacy_origin,
             'origin_one_transformed': origin_one_world,
             'origin_two_transformed': origin_two_world,
@@ -577,12 +709,26 @@ def make_joints_dict(root, msg):
             'anchored_origin_transformed': anchored_origin_world,
             'parent_translation': parent_translation,
             'parent_link_frame_world': parent_link_frame_world,
+            'parent_link_frame_source': parent_link_frame_source,
             'child_link_frame_world': child_link_frame_world,
+            'child_link_frame_source': child_link_frame_source,
             'final_urdf_origin': final_urdf_origin,
             'parent_relative_origin': parent_relative_origin,
+            'selected_joint_world_origin': xyz_of_joint,
+            'legacy_case_raw_origins_equal': legacy_case_raw_origins_equal,
+            'legacy_case_raw_two_equals_occurrence_one_translation': legacy_case_raw_two_equals_occurrence_one_translation,
+            'context_anchor_joint': context_anchor_joint,
+            'context_anchor_raw_origin': context_anchor_raw_origin,
+            'context_anchor_world_origin': context_anchor_world_origin,
+            'context_delta': context_delta,
+            'thumb_frame_experiment_enabled': THUMB_FRAME_EXPERIMENT_ENABLED,
+            'thumb_frame_experiment_rotation': THUMB_RAW_DELTA_TO_WORLD_MATRIX,
+            'thumb_frame_experiment_delta': thumb_frame_experiment_delta,
+            'template_delta_norm': template_delta_norm,
             'origin_strategy': origin_strategy,
             'selection_reason': selection_reason,
             'origin_warning': origin_warning,
+            'origin_trace_error': origin_trace_error,
             'origin_candidates': origin_candidates,
             'template_group_key': group_key_text(template_group_key),
             'template_group_size': template_group_size,
@@ -603,8 +749,8 @@ def make_joints_dict(root, msg):
         link_frame_world_cm[joint_dict['child']] = [value * 100.0 for value in joint_dict['xyz']]
 
         try:
-            for ancestor in ancestor_occurrences(joint.occurrenceOne):
-                if is_descendant_or_same(joint.occurrenceTwo, ancestor):
+            for ancestor in ancestor_occurrences(child_occ):
+                if is_descendant_or_same(parent_occ, ancestor):
                     continue
                 ancestor_key = utils.occurrence_key(ancestor)
                 if ancestor_key in context_anchors:
@@ -639,7 +785,7 @@ def make_joints_dict(root, msg):
             except:
                 xyz = [0.0, 0.0, 0.0]
             child_link_frame_world = [value * 100.0 for value in xyz]
-            parent_link_frame_world = get_link_frame_world_cm(parent, fallback_occ=parent_occ)
+            parent_link_frame_world, parent_link_frame_source = get_link_frame_world_cm_with_source(parent, fallback_occ=parent_occ)
             final_urdf_origin = None
             if parent_link_frame_world is not None:
                 final_urdf_origin = [
@@ -676,12 +822,23 @@ def make_joints_dict(root, msg):
                 'anchored_origin_transformed': None,
                 'parent_translation': None,
                 'parent_link_frame_world': parent_link_frame_world,
+                'parent_link_frame_source': parent_link_frame_source,
                 'child_link_frame_world': child_link_frame_world,
+                'child_link_frame_source': 'implicit_fixed_child_occurrence_translation',
                 'final_urdf_origin': final_urdf_origin,
                 'parent_relative_origin': None,
+                'selected_joint_world_origin': child_link_frame_world,
+                'legacy_case_raw_origins_equal': None,
+                'legacy_case_raw_two_equals_occurrence_one_translation': None,
+                'context_anchor_joint': None,
+                'context_anchor_raw_origin': None,
+                'context_anchor_world_origin': None,
+                'context_delta': None,
+                'template_delta_norm': None,
                 'origin_strategy': 'implicit_fixed_occurrence_translation',
                 'selection_reason': 'implicit assembly hierarchy joint uses the child occurrence translation',
                 'origin_warning': '',
+                'origin_trace_error': '',
                 'origin_candidates': {
                     'occurrence_translation': child_link_frame_world,
                 },

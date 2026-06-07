@@ -20,8 +20,10 @@ from .core import Link, Joint, Write
 
 def run(context):
     ui = None
+    title = 'Fusion 360 -> ROS 2 URDF'
     success_msg = 'Successfully created URDF file'
     msg = success_msg
+    save_dir = None
 
     try:
         # --------------------
@@ -31,7 +33,6 @@ def run(context):
 
         product = app.activeProduct
         design = adsk.fusion.Design.cast(product)
-        title = 'Fusion 360 -> ROS 2 URDF'
         if not design:
             ui.messageBox('No active Fusion design', title)
             return
@@ -121,6 +122,7 @@ def run(context):
             mesh_export_results = utils.export_stl(design, save_dir, copied_occs)
             Write.write_debug_export_graph(root, joints_dict, save_dir, mesh_export_results, occurrence_records)
             Write.write_debug_joint_origin_candidates(joints_dict, save_dir)
+            Write.write_debug_joint_origin_trace(joints_dict, links_xyz_dict, save_dir)
             mesh_export_failures = utils.get_mesh_export_failures(mesh_export_results)
             if mesh_export_failures:
                 failed_links = '\n'.join([
@@ -180,6 +182,7 @@ def run(context):
             mesh_export_results = utils.export_stl(design, save_dir, copied_occs)
             Write.write_debug_export_graph(root, joints_dict, save_dir, mesh_export_results, occurrence_records)
             Write.write_debug_joint_origin_candidates(joints_dict, save_dir)
+            Write.write_debug_joint_origin_trace(joints_dict, links_xyz_dict, save_dir)
             mesh_export_failures = utils.get_mesh_export_failures(mesh_export_results)
             if mesh_export_failures:
                 failed_links = '\n'.join([
@@ -194,6 +197,15 @@ def run(context):
 
 
     except Exception as e:
+        trace_text = traceback.format_exc()
+        if save_dir:
+            try:
+                with open(os.path.join(save_dir, 'export_error_traceback.txt'), mode='w') as f:
+                    f.write(trace_text)
+            except:
+                pass
         if ui:
-            ui.messageBox(f'Failed:\n{str(e)}', title)
-
+            error_msg = 'Failed:\n{}'.format(str(e))
+            if save_dir:
+                error_msg += '\n\nSee export_error_traceback.txt in the export folder for details.'
+            ui.messageBox(error_msg, title)

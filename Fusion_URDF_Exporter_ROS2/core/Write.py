@@ -10,6 +10,34 @@ from xml.etree.ElementTree import Element, SubElement
 from . import Link, Joint, launch_templates
 from ..utils import utils
 
+
+def _debug_world_cm_to_m(debug_value):
+    if debug_value is None:
+        return None
+    return [round(value / 100.0, 6) for value in debug_value]
+
+
+def _joint_referenced_link_frames(joints_dict):
+    """Return link names referenced by joints and their world-frame xyz in meters."""
+    link_frames = {}
+    for joint_name, joint_dict in joints_dict.items():
+        debug = joint_dict.get('debug', {})
+        parent = joint_dict['parent']
+        child = joint_dict['child']
+
+        if parent != 'base_link' and parent not in link_frames:
+            parent_xyz = _debug_world_cm_to_m(debug.get('parent_link_frame_world'))
+            link_frames[parent] = parent_xyz
+
+        if child not in link_frames:
+            child_xyz = joint_dict.get('xyz')
+            if child_xyz is None:
+                child_xyz = _debug_world_cm_to_m(debug.get('child_link_frame_world'))
+            link_frames[child] = child_xyz
+
+    return link_frames
+
+
 def write_link_urdf(joints_dict, repo, links_xyz_dict, file_name, inertial_dict, mesh_path_prefix=None):
     """
     Write links information into urdf "repo/file_name"
@@ -53,16 +81,26 @@ def write_link_urdf(joints_dict, repo, links_xyz_dict, file_name, inertial_dict,
 
         # others
         written_links = set(['base_link'])
-        for joint in joints_dict:
-            name = joints_dict[joint]['child']
+        link_frames = _joint_referenced_link_frames(joints_dict)
+        for name, xyz in link_frames.items():
             if name in written_links:
                 continue
+            if xyz is None:
+                app = adsk.core.Application.get()
+                ui = app.userInterface
+                ui.messageBox("The link\n\n%s\n\nis referenced by a joint, but its link-frame position could not be determined.\n\nCheck debug_export_graph.txt for the joint that references this link." % name, "Error!")
+                quit()
+            if name not in inertial_dict:
+                app = adsk.core.Application.get()
+                ui = app.userInterface
+                ui.messageBox("The link\n\n%s\n\nis referenced by a joint, but no inertial/mesh data was exported for it.\n\nCheck whether this occurrence has direct physical bodies or whether the joint should connect to a different child link." % name, "Error!")
+                quit()
             mesh_filename = None
             if mesh_path_prefix is not None:
                 mesh_filename = mesh_path_prefix + name + '.stl'
             center_of_mass = \
-                [ i-j for i, j in zip(inertial_dict[name]['center_of_mass'], joints_dict[joint]['xyz'])]
-            link = Link.Link(name=name, xyz=joints_dict[joint]['xyz'],\
+                [ i-j for i, j in zip(inertial_dict[name]['center_of_mass'], xyz)]
+            link = Link.Link(name=name, xyz=xyz,\
                 center_of_mass=center_of_mass,\
                 repo=repo, mass=inertial_dict[name]['mass'],\
                 inertia_tensor=inertial_dict[name]['inertia'],
@@ -496,6 +534,8 @@ def write_debug_export_graph(root, joints_dict, save_dir, mesh_export_results=No
             f.write('  source: {}\n'.format(debug.get('source', 'unknown')))
             f.write('  occurrenceOne: {}\n'.format(debug.get('occurrence_one', 'None')))
             f.write('  occurrenceTwo: {}\n'.format(debug.get('occurrence_two', 'None')))
+            f.write('  occurrenceOne resolution: {}\n'.format(debug.get('occurrence_one_resolution', 'unknown')))
+            f.write('  occurrenceTwo resolution: {}\n'.format(debug.get('occurrence_two_resolution', 'unknown')))
             f.write('  resolved parent link: {}\n'.format(joint.get('parent')))
             f.write('  resolved child link: {}\n'.format(joint.get('child')))
             f.write('  joint type: {}\n'.format(joint.get('type')))
@@ -560,6 +600,10 @@ def write_debug_joint_origin_candidates(joints_dict, save_dir):
         'raw_origin_two_parent_translation_relative',
         'parent_relative_world',
         'anchored_delta_unrotated',
+        'anchored_context_delta_rotated',
+        'anchored_parent_delta_rotated',
+        'anchored_thumb_frame_experiment',
+        'thumb_frame_experiment_delta',
         'template_parent_relative',
         'template_parent_relative_world',
         'occurrence_translation',
@@ -571,6 +615,8 @@ def write_debug_joint_origin_candidates(joints_dict, save_dir):
         'joint_type',
         'parent_link',
         'child_link',
+        'occurrence_one_resolution',
+        'occurrence_two_resolution',
         'selected_strategy',
         'selection_reason',
         'warning',
@@ -586,6 +632,8 @@ def write_debug_joint_origin_candidates(joints_dict, save_dir):
         'template_group_size',
         'template_source_joint',
         'template_candidates_cm',
+        'thumb_frame_experiment_enabled',
+        'thumb_frame_experiment_rotation',
     ] + [column + '_cm' for column in candidate_columns]
 
     with open(file_name, mode='w', newline='') as f:
@@ -602,6 +650,8 @@ def write_debug_joint_origin_candidates(joints_dict, save_dir):
                 'joint_type': safe_value(joint.get('type')),
                 'parent_link': safe_value(joint.get('parent')),
                 'child_link': safe_value(joint.get('child')),
+                'occurrence_one_resolution': safe_value(debug.get('occurrence_one_resolution')),
+                'occurrence_two_resolution': safe_value(debug.get('occurrence_two_resolution')),
                 'selected_strategy': safe_value(debug.get('origin_strategy')),
                 'selection_reason': safe_value(debug.get('selection_reason')),
                 'warning': safe_value(debug.get('origin_warning')),
@@ -617,10 +667,189 @@ def write_debug_joint_origin_candidates(joints_dict, save_dir):
                 'template_group_size': safe_value(debug.get('template_group_size')),
                 'template_source_joint': safe_value(debug.get('template_source_joint')),
                 'template_candidates_cm': safe_value(debug.get('template_candidates')),
+                'thumb_frame_experiment_enabled': safe_value(debug.get('thumb_frame_experiment_enabled')),
+                'thumb_frame_experiment_rotation': safe_value(debug.get('thumb_frame_experiment_rotation')),
             }
             for column in candidate_columns:
                 row[column + '_cm'] = safe_value(candidates.get(column))
             writer.writerow(row)
+
+
+def write_debug_joint_origin_trace(joints_dict, links_xyz_dict, save_dir):
+    """
+    Write a verbose, per-joint origin calculation trace for manual debugging.
+    Fusion API distances are centimeters unless a label explicitly says meters.
+    """
+    file_name = os.path.join(save_dir, 'debug_joint_origin_trace.txt')
+
+    def safe_value(value):
+        if value is None:
+            return 'None'
+        if isinstance(value, dict):
+            return '{' + ', '.join([
+                '{}: {}'.format(key, safe_value(value[key]))
+                for key in sorted(value.keys())
+            ]) + '}'
+        if isinstance(value, list):
+            return '[' + ', '.join([safe_value(i) for i in value]) + ']'
+        return str(value)
+
+    def negate_vector(value):
+        if value is None:
+            return None
+        return [-item for item in value]
+
+    def vector_sub(v1, v2):
+        if v1 is None or v2 is None:
+            return None
+        return [round(v1[i] - v2[i], 6) for i in range(3)]
+
+    child_links = set()
+    child_link_counts = {}
+    referenced_links = set(['base_link'])
+    for joint_name in joints_dict:
+        joint = joints_dict[joint_name]
+        referenced_links.add(joint.get('parent'))
+        referenced_links.add(joint.get('child'))
+        child_links.add(joint.get('child'))
+        child_link_counts[joint.get('child')] = child_link_counts.get(joint.get('child'), 0) + 1
+    root_like_links = sorted([
+        link_name for link_name in referenced_links
+        if link_name and link_name != 'base_link' and link_name not in child_links
+    ])
+    duplicate_child_links = sorted([
+        link_name for link_name in child_link_counts
+        if link_name and child_link_counts.get(link_name, 0) > 1
+    ])
+
+    with open(file_name, mode='w') as f:
+        f.write('Fusion URDF joint origin calculation trace\n')
+        f.write('Units: Fusion raw values and transformed world values are centimeters. URDF values are meters.\n')
+        f.write('Write-stage note: Link.Link stores link visual/collision xyz as the negative of link world xyz.\n')
+        f.write('Therefore the URDF joint origin is links_xyz_dict[parent] - links_xyz_dict[child] = child_world - parent_world.\n')
+        f.write('\n')
+
+        f.write('joint topology:\n')
+        for joint_name in joints_dict:
+            joint = joints_dict[joint_name]
+            f.write('- {}: {} -> {} ({})\n'.format(
+                joint_name,
+                joint.get('parent'),
+                joint.get('child'),
+                joint.get('type'),
+            ))
+        f.write('non-base links referenced by joints but not used as any joint child: {}\n'.format(safe_value(root_like_links)))
+        f.write('links used as a child by more than one joint: {}\n'.format(safe_value(duplicate_child_links)))
+        f.write('\n')
+
+        f.write('link frames used during final URDF writing:\n')
+        for link_name in sorted(links_xyz_dict.keys()):
+            stored_xyz = links_xyz_dict.get(link_name)
+            f.write('- link: {}\n'.format(link_name))
+            f.write('  links_xyz_dict stored visual/collision xyz m: {}\n'.format(safe_value(stored_xyz)))
+            f.write('  inferred link frame world xyz m: {}\n'.format(safe_value(negate_vector(stored_xyz))))
+        f.write('\n')
+
+        f.write('joints:\n')
+        for joint_name in joints_dict:
+            joint = joints_dict[joint_name]
+            debug = joint.get('debug', {})
+            candidates = debug.get('origin_candidates', {}) or {}
+            parent = joint.get('parent')
+            child = joint.get('child')
+            parent_stored = links_xyz_dict.get(parent)
+            child_stored = links_xyz_dict.get(child)
+            actual_urdf_origin = vector_sub(parent_stored, child_stored)
+
+            f.write('- joint name: {}\n'.format(debug.get('joint_name', joint_name)))
+            f.write('  unique exported joint name: {}\n'.format(joint_name))
+            f.write('  type: {}\n'.format(joint.get('type')))
+            f.write('  parent link: {}\n'.format(parent))
+            f.write('  child link: {}\n'.format(child))
+            f.write('  source: {}\n'.format(debug.get('source', 'unknown')))
+            f.write('\n')
+
+            f.write('  Fusion inputs:\n')
+            f.write('    occurrenceOne: {}\n'.format(debug.get('occurrence_one', 'None')))
+            f.write('    occurrenceTwo: {}\n'.format(debug.get('occurrence_two', 'None')))
+            f.write('    occurrenceOne resolution: {}\n'.format(debug.get('occurrence_one_resolution', 'unknown')))
+            f.write('    occurrenceTwo resolution: {}\n'.format(debug.get('occurrence_two_resolution', 'unknown')))
+            f.write('    raw origin one cm: {}\n'.format(safe_value(debug.get('raw_origin_one'))))
+            f.write('    raw origin two cm: {}\n'.format(safe_value(debug.get('raw_origin_two'))))
+            f.write('    raw axis: {}\n'.format(safe_value(debug.get('raw_axis'))))
+            f.write('    occurrenceOne transform matrix: {}\n'.format(safe_value(debug.get('occurrence_one_transform'))))
+            f.write('    occurrenceTwo transform matrix: {}\n'.format(safe_value(debug.get('occurrence_two_transform'))))
+            f.write('    context occurrence: {}\n'.format(debug.get('context_occurrence', 'None')))
+            f.write('    context occurrence transform matrix: {}\n'.format(safe_value(debug.get('context_occurrence_transform'))))
+            f.write('\n')
+
+            f.write('  Legacy Fusion-origin rule:\n')
+            f.write('    raw_origin_two == raw_origin_one: {}\n'.format(safe_value(debug.get('legacy_case_raw_origins_equal'))))
+            f.write('    raw_origin_two == occurrenceOne.translation: {}\n'.format(safe_value(debug.get('legacy_case_raw_two_equals_occurrence_one_translation'))))
+            f.write('    legacy origin cm: {}\n'.format(safe_value(debug.get('legacy_origin'))))
+            f.write('\n')
+
+            f.write('  Transformed candidates:\n')
+            f.write('    occurrenceOne.transform * raw_origin_one cm: {}\n'.format(safe_value(debug.get('origin_one_transformed'))))
+            f.write('    occurrenceTwo.transform * raw_origin_two cm: {}\n'.format(safe_value(debug.get('origin_two_transformed'))))
+            f.write('    context.transform * raw_origin_two cm: {}\n'.format(safe_value(debug.get('context_origin_transformed'))))
+            f.write('\n')
+
+            f.write('  Parent-relative candidate:\n')
+            f.write('    parent occurrence translation cm: {}\n'.format(safe_value(debug.get('parent_translation'))))
+            f.write('    raw_origin_two - parent occurrence translation cm: {}\n'.format(safe_value(debug.get('parent_relative_origin'))))
+            f.write('    parent link frame world cm: {}\n'.format(safe_value(debug.get('parent_link_frame_world'))))
+            f.write('    parent link frame source: {}\n'.format(debug.get('parent_link_frame_source', 'unknown')))
+            f.write('    parent link frame world + parent-relative origin cm: {}\n'.format(safe_value(candidates.get('parent_relative_world'))))
+            f.write('\n')
+
+            f.write('  Context-anchor candidate:\n')
+            f.write('    context anchor joint: {}\n'.format(debug.get('context_anchor_joint', 'None')))
+            f.write('    context anchor raw origin cm: {}\n'.format(safe_value(debug.get('context_anchor_raw_origin'))))
+            f.write('    context anchor world origin cm: {}\n'.format(safe_value(debug.get('context_anchor_world_origin'))))
+            f.write('    raw_origin_two - context_anchor_raw_origin cm: {}\n'.format(safe_value(debug.get('context_delta'))))
+            f.write('    anchor world + raw delta cm: {}\n'.format(safe_value(candidates.get('anchored_delta_unrotated'))))
+            f.write('    anchor world + context-rotated delta cm: {}\n'.format(safe_value(candidates.get('anchored_context_delta_rotated'))))
+            f.write('    anchor world + parent-rotated delta cm: {}\n'.format(safe_value(candidates.get('anchored_parent_delta_rotated'))))
+            f.write('    thumb frame experiment enabled: {}\n'.format(safe_value(debug.get('thumb_frame_experiment_enabled'))))
+            f.write('    thumb raw-delta-to-world rotation: {}\n'.format(safe_value(debug.get('thumb_frame_experiment_rotation'))))
+            f.write('    thumb experiment rotated delta cm: {}\n'.format(safe_value(debug.get('thumb_frame_experiment_delta'))))
+            f.write('    anchor world + thumb experiment rotated delta cm: {}\n'.format(safe_value(candidates.get('anchored_thumb_frame_experiment'))))
+            f.write('\n')
+
+            f.write('  Repeated-template candidate:\n')
+            f.write('    template group key: {}\n'.format(debug.get('template_group_key', 'None')))
+            f.write('    template group size: {}\n'.format(debug.get('template_group_size', 0)))
+            f.write('    template source joint: {}\n'.format(debug.get('template_source_joint', 'None')))
+            f.write('    template parent-relative origin cm: {}\n'.format(safe_value(debug.get('template_parent_relative_origin'))))
+            f.write('    parent frame + template parent-relative origin cm: {}\n'.format(safe_value(debug.get('template_world_origin'))))
+            f.write('    own parent-relative vs template distance cm: {}\n'.format(safe_value(debug.get('template_delta_norm'))))
+            f.write('    template candidates cm: {}\n'.format(safe_value(debug.get('template_candidates'))))
+            f.write('\n')
+
+            f.write('  Selected child link frame:\n')
+            f.write('    selected strategy: {}\n'.format(debug.get('origin_strategy', 'unknown')))
+            f.write('    selection reason: {}\n'.format(debug.get('selection_reason', '')))
+            f.write('    selected joint world origin cm: {}\n'.format(safe_value(debug.get('selected_joint_world_origin'))))
+            f.write('    child link frame world cm after rounding: {}\n'.format(safe_value(debug.get('child_link_frame_world'))))
+            f.write('    child link frame source: {}\n'.format(debug.get('child_link_frame_source', 'unknown')))
+            f.write('    exported child link frame world xyz m: {}\n'.format(safe_value(joint.get('xyz'))))
+            f.write('    debug-time final URDF origin m = child_link_frame_world - parent_link_frame_world: {}\n'.format(safe_value(debug.get('final_urdf_origin'))))
+            f.write('\n')
+
+            f.write('  Final URDF write calculation:\n')
+            f.write('    links_xyz_dict[parent] stored m: {}\n'.format(safe_value(parent_stored)))
+            f.write('    links_xyz_dict[child] stored m: {}\n'.format(safe_value(child_stored)))
+            f.write('    inferred parent world m: {}\n'.format(safe_value(negate_vector(parent_stored))))
+            f.write('    inferred child world m: {}\n'.format(safe_value(negate_vector(child_stored))))
+            f.write('    actual URDF <origin xyz> m = links_xyz_dict[parent] - links_xyz_dict[child]: {}\n'.format(safe_value(actual_urdf_origin)))
+            f.write('    exported axis: {}\n'.format(safe_value(joint.get('axis'))))
+            f.write('\n')
+
+            f.write('  Warnings/errors:\n')
+            f.write('    origin warning: {}\n'.format(debug.get('origin_warning', '')))
+            f.write('    origin trace error: {}\n'.format(debug.get('origin_trace_error', '')))
+            f.write('\n')
 
 
 

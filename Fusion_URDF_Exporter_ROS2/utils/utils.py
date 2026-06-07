@@ -82,18 +82,33 @@ def get_direct_bodies(occ):
     return body_proxies
 
 
+def get_direct_body_count(occ):
+    """
+    Return direct body count without creating assembly-context body proxies.
+    Some Fusion proxy occurrences can throw InternalValidationError when body
+    proxies are created only for link discovery.
+    """
+    try:
+        return occ.component.bRepBodies.count
+    except:
+        try:
+            return occ.bRepBodies.count
+        except:
+            return 0
+
+
 def occurrence_has_bodies(occ):
     """
     Return True when an occurrence directly owns geometry for a URDF link.
     """
-    return len(get_direct_bodies(occ)) > 0
+    return get_direct_body_count(occ) > 0
 
 
 def occurrence_body_count(occ):
     """
     Return the number of bodies directly owned by this occurrence.
     """
-    return len(get_direct_bodies(occ))
+    return get_direct_body_count(occ)
 
 
 def get_link_occurrences(root):
@@ -158,13 +173,17 @@ def occurrence_key(occ):
     Return a stable key for mapping an occurrence during one export run.
     """
     try:
-        return occ.entityToken
+        return occ.fullPathName
     except:
         pass
     try:
-        return occ.fullPathName
-    except:
         return occ.name
+    except:
+        pass
+    try:
+        return occ.entityToken
+    except:
+        return str(id(occ))
 
 
 def get_occurrence_parent_map(root):
@@ -284,18 +303,31 @@ def occurrence_link_name(occ):
     return link_name
 
 
-def resolve_link_occurrence(occ):
+def resolve_link_occurrence(occ, preferred_component_names=None):
     """
     Resolve a joint occurrence to the leaf occurrence used as a URDF link.
 
     If the joint references an occurrence that directly owns geometry, use it.
     If it references an empty assembly that contains exactly one link, use that
-    link. Assemblies containing multiple links are ambiguous for one URDF joint.
+    link. If a preferred component name is provided, use the matching child link
+    under an assembly before treating multiple links as ambiguous.
     """
     if occurrence_has_bodies(occ):
         return occ
 
     links = get_link_occurrences_under(occ)
+    if preferred_component_names is not None:
+        for preferred_name in preferred_component_names:
+            matches = []
+            for link in links:
+                try:
+                    if link.component.name == preferred_name:
+                        matches.append(link)
+                except:
+                    pass
+            if len(matches) == 1:
+                return matches[0]
+
     if len(links) == 1:
         return links[0]
     return None
