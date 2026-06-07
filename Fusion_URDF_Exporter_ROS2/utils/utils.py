@@ -6,12 +6,10 @@ Created on Sun May 12 19:15:34 2019
 """
 
 import adsk, adsk.core, adsk.fusion
+import math
 import os.path, re
 from xml.etree import ElementTree
 from xml.dom import minidom
-from shutil import copytree
-import fileinput
-import sys
 
 def sanitize_name(name):
     """
@@ -48,6 +46,139 @@ def collection_to_list(collection):
         return [collection.item(i) for i in range(collection.count)]
 
 
+def matrix_to_list(matrix):
+    try:
+        return list(matrix.asArray())
+    except:
+        return None
+
+
+def identity_matrix():
+    return [
+        1.0, 0.0, 0.0, 0.0,
+        0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0,
+        0.0, 0.0, 0.0, 1.0,
+    ]
+
+
+def matrix_multiply(a, b):
+    if a is None or b is None:
+        return None
+    result = [0.0] * 16
+    for row in range(4):
+        for col in range(4):
+            result[row * 4 + col] = sum(
+                a[row * 4 + k] * b[k * 4 + col]
+                for k in range(4)
+            )
+    return result
+
+
+def matrix_inverse_rigid(m):
+    if m is None:
+        return None
+    result = identity_matrix()
+    for row in range(3):
+        for col in range(3):
+            result[row * 4 + col] = m[col * 4 + row]
+    t = [m[3], m[7], m[11]]
+    inv_t = [
+        -sum(result[row * 4 + col] * t[col] for col in range(3))
+        for row in range(3)
+    ]
+    result[3], result[7], result[11] = inv_t
+    return result
+
+
+def transform_point(m, point):
+    if m is None or point is None:
+        return None
+    return [
+        m[row * 4 + 0] * point[0] +
+        m[row * 4 + 1] * point[1] +
+        m[row * 4 + 2] * point[2] +
+        m[row * 4 + 3]
+        for row in range(3)
+    ]
+
+
+def transform_vector(m, vector):
+    if m is None or vector is None:
+        return None
+    return [
+        m[row * 4 + 0] * vector[0] +
+        m[row * 4 + 1] * vector[1] +
+        m[row * 4 + 2] * vector[2]
+        for row in range(3)
+    ]
+
+
+def matrix_translation(m):
+    if m is None:
+        return None
+    return [m[3], m[7], m[11]]
+
+
+def world_aligned_frame(transform):
+    """
+    Return an identity-rotation frame at transform's translation.
+    """
+    if transform is None:
+        return None
+    frame = identity_matrix()
+    frame[3], frame[7], frame[11] = matrix_translation(transform)
+    return frame
+
+
+def matrix_to_urdf_rpy(m):
+    if m is None:
+        return [0.0, 0.0, 0.0]
+
+    r00, r01, r02 = m[0], m[1], m[2]
+    r10, r11, r12 = m[4], m[5], m[6]
+    r20, r21, r22 = m[8], m[9], m[10]
+    sy = math.sqrt(r00 * r00 + r10 * r10)
+
+    if sy > 1e-9:
+        roll = math.atan2(r21, r22)
+        pitch = math.atan2(-r20, sy)
+        yaw = math.atan2(r10, r00)
+    else:
+        roll = math.atan2(-r12, r11)
+        pitch = math.atan2(-r20, sy)
+        yaw = 0.0
+
+    return [roll, pitch, yaw]
+
+
+def normalize_vector(vector):
+    if vector is None:
+        return None
+    norm = math.sqrt(sum(value * value for value in vector))
+    if norm < 1e-12:
+        return None
+    return [value / norm for value in vector]
+
+
+def vector_distance(a, b):
+    if a is None or b is None:
+        return None
+    return math.sqrt(sum((a[i] - b[i]) * (a[i] - b[i]) for i in range(3)))
+
+
+def cm_to_m_vector(vector, precision=6):
+    if vector is None:
+        return None
+    return [round(value / 100.0, precision) for value in vector]
+
+
+def rounded_vector(vector, precision=6):
+    if vector is None:
+        return None
+    return [round(value, precision) for value in vector]
+
+
 def get_child_occurrences(occ):
     """
     Return the direct children of an occurrence, if Fusion exposes them.
@@ -80,6 +211,17 @@ def get_direct_bodies(occ):
         except:
             body_proxies.append(body)
     return body_proxies
+
+
+def get_direct_native_bodies(occ):
+    """
+    Return bodies owned directly by this occurrence's component in component
+    local coordinates.
+    """
+    try:
+        return collection_to_list(occ.component.bRepBodies)
+    except:
+        return []
 
 
 def get_direct_body_count(occ):
@@ -129,6 +271,18 @@ def get_link_occurrences(root):
         walk(occ)
 
     return links
+
+
+def get_export_link_occurrences(root):
+    """
+    Return occurrences that should be represented as URDF links.
+
+    Only occurrences that directly own geometry become URDF links. Empty
+    assembly occurrences are intentionally skipped; when a Fusion joint points
+    at an empty assembly, resolve_link_occurrence may map it to a single
+    geometry-bearing descendant.
+    """
+    return get_link_occurrences(root)
 
 
 def get_leaf_occurrences(root):
@@ -203,13 +357,16 @@ def get_occurrence_parent_map(root):
     return parent_map
 
 
-def get_parent_link_occurrence(occ, parent_map):
+def get_parent_link_occurrence(occ, parent_map, link_keys=None):
     """
     Return the nearest ancestor occurrence that is exported as a URDF link.
     """
     parent = parent_map.get(occurrence_key(occ))
     while parent is not None:
-        if occurrence_has_bodies(parent):
+        if link_keys is not None:
+            if occurrence_key(parent) in link_keys:
+                return parent
+        elif occurrence_has_bodies(parent):
             return parent
         parent = parent_map.get(occurrence_key(parent))
     return None
@@ -303,31 +460,19 @@ def occurrence_link_name(occ):
     return link_name
 
 
-def resolve_link_occurrence(occ, preferred_component_names=None):
+def resolve_link_occurrence(occ):
     """
-    Resolve a joint occurrence to the leaf occurrence used as a URDF link.
+    Resolve a joint occurrence to the occurrence used as a URDF link.
 
-    If the joint references an occurrence that directly owns geometry, use it.
-    If it references an empty assembly that contains exactly one link, use that
-    link. If a preferred component name is provided, use the matching child link
-    under an assembly before treating multiple links as ambiguous.
+    Joint endpoints should normally reference a geometry-bearing occurrence.
+    If Fusion reports an empty assembly occurrence, use its only geometry
+    descendant. Multiple geometry descendants are ambiguous and should be fixed
+    in the Fusion model.
     """
     if occurrence_has_bodies(occ):
         return occ
 
     links = get_link_occurrences_under(occ)
-    if preferred_component_names is not None:
-        for preferred_name in preferred_component_names:
-            matches = []
-            for link in links:
-                try:
-                    if link.component.name == preferred_name:
-                        matches.append(link)
-                except:
-                    pass
-            if len(matches) == 1:
-                return matches[0]
-
     if len(links) == 1:
         return links[0]
     return None
@@ -385,24 +530,20 @@ def get_all_joints(root):
 
 def copy_occs(root):
     """
-    duplicate all link components
+    Duplicate link geometry into temporary identity components for STL export.
+
+    Bodies are copied through assembly-context proxies, so repeated component
+    instances keep their occurrence placement in the exported STL.
     """
     def copy_body(allOccs, occs, link_name):
         """
-        copy the old occs to new component
+        copy assembly-context bodies to a temporary component
         """
         bodies = get_direct_bodies(occs)
         transform = adsk.core.Matrix3D.create()
 
-        # Create new components from occs
-        # This support even when a component has some occses.
-
-        new_occs = allOccs.addNewComponent(transform)  # this create new occs
-        if occs.component.name == 'base_link':
-            occs.component.name = 'old_component'
-            new_occs.component.name = 'base_link'
-        else:
-            new_occs.component.name = link_name
+        new_occs = allOccs.addNewComponent(transform)
+        new_occs.component.name = link_name
         new_occs = allOccs.item((allOccs.count-1))
         copied_body_count = 0
         copy_errors = []
@@ -428,10 +569,9 @@ def copy_occs(root):
             return occ.name
 
     allOccs = root.occurrences
-    oldOccs = []
     copied_occs = []
     copy_records = []
-    for occs in get_link_occurrences(root):
+    for occs in get_export_link_occurrences(root):
         body_count = occurrence_body_count(occs)
         if body_count > 0:
             copy_records.append({
@@ -442,10 +582,6 @@ def copy_occs(root):
     for record in copy_records:
         occs = record['occurrence']
         copied_occs.append(copy_body(allOccs, occs, record['link_name']))
-        oldOccs.append(occs)
-
-    for occs in oldOccs:
-        occs.component.name = 'old_component'
 
     return copied_occs
 
@@ -572,54 +708,3 @@ def prettify(elem):
     rough_string = ElementTree.tostring(elem, 'utf-8')
     reparsed = minidom.parseString(rough_string)
     return reparsed.toprettyxml(indent="  ")
-
-def create_package(package_name, save_dir, package_dir):
-    try: os.mkdir(save_dir + '/launch')
-    except: pass
-
-    try: os.mkdir(save_dir + '/urdf')
-    except: pass
-
-    try: os.mkdir(save_dir + '/config')
-    except: pass
-
-    try: os.mkdir(save_dir + '/resource')
-    except: pass
-    with open(os.path.join(save_dir, 'resource', package_name), 'w'):
-        pass
-
-    try: os.mkdir(save_dir + '/test')
-    except: pass
-
-    copytree(package_dir, save_dir, dirs_exist_ok=True)
-
-def update_setup_py(save_dir, package_name):
-    file_name = save_dir + '/setup.py'
-
-    for line in fileinput.input(file_name, inplace=True):
-        if "package_name = 'fusion2urdf_ros2'" in line:
-            sys.stdout.write("package_name = '" + package_name + "'\n")
-        else:
-            sys.stdout.write(line)
-
-def update_setup_cfg(save_dir, package_name):
-    file_name = save_dir + '/setup.cfg'
-
-    for line in fileinput.input(file_name, inplace=True):
-        if "script-dir" in line:
-            sys.stdout.write("script-dir=$base/lib/" + package_name + "\n")
-        elif "install-scripts" in line:
-            sys.stdout.write("install-scripts=$base/lib/" + package_name + "\n")
-        else:
-            sys.stdout.write(line)
-
-def update_package_xml(save_dir, package_name):
-    file_name = save_dir + '/package.xml'
-
-    for line in fileinput.input(file_name, inplace=True):
-        if '<name>' in line:
-            sys.stdout.write("<name>" + package_name + "</name>\n")
-        elif '<description>' in line:
-            sys.stdout.write("<description>The " + package_name + " package</description>\n")
-        else:
-            sys.stdout.write(line)
