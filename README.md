@@ -1,6 +1,6 @@
 # Autodesk Fusion 360 to URDF
 
-This Fusion 360 add-in exports a robot model as a plain URDF file with assembly-positioned STL meshes and debug files. It does not generate xacro, Gazebo files, ROS 2 launch files, or a ROS 2 package.
+This Fusion 360 add-in exports a robot model as a plain URDF file with assembly-positioned STL visual meshes, simple primitive collision geometry, and debug files. It does not generate xacro, Gazebo files, ROS 2 launch files, or a ROS 2 package.
 
 ## Installation
 
@@ -51,6 +51,7 @@ meshes/<link_name>.stl
 debug_export_graph.txt
 debug_joint_origin_candidates.csv
 debug_joint_origin_trace.txt
+debug_collision_primitives.csv
 ```
 
 If the export fails with a Python exception, the exporter also writes:
@@ -59,7 +60,7 @@ If the export fails with a Python exception, the exporter also writes:
 export_error_traceback.txt
 ```
 
-The generated URDF uses relative mesh paths such as `../meshes/base_link.stl`, so the `urdf/` and `meshes/` folders should stay together. You can load the URDF with any standard URDF viewer, RViz setup, simulator, or downstream conversion tool that accepts plain URDF.
+The generated URDF uses relative visual mesh paths such as `../meshes/base_link.stl`, so the `urdf/` and `meshes/` folders should stay together. Collision elements use simple URDF primitives for sphere-, cylinder-, and capsule-like parts; other parts reuse the visual mesh as their collision mesh. You can load the URDF with any standard URDF viewer, RViz setup, simulator, or downstream conversion tool that accepts plain URDF.
 
 ## Fusion Design Requirements
 
@@ -85,7 +86,7 @@ Fusion joints should follow this convention:
 - Supported joint types are Rigid, Revolute, and Slider.
 - Each non-root URDF link must have exactly one parent in the final tree.
 
-The exporter uses Fusion joint frame transforms to compute URDF joint origins and axes. Link frames are kept aligned with `base_link`, while STL meshes are exported in their assembly positions and offset back into each link frame from the URDF visual and collision origin. Avoid editing the generated URDF to compensate for CAD mistakes; instead, check the Fusion joint placement and rerun the export.
+The exporter uses Fusion joint frame transforms to compute URDF joint origins and axes. Link frames are kept aligned with `base_link`, while STL visual meshes are exported in their assembly positions and offset back into each link frame from the URDF visual origin. Default collision geometry is fitted from those visual STL files as simple primitives. Avoid editing the generated URDF to compensate for CAD mistakes; instead, check the Fusion joint placement and rerun the export.
 
 These cases are not handled automatically and may require manual URDF editing:
 
@@ -101,11 +102,18 @@ The repository still includes the original example files:
 
 - [demos/rosbot/rosbot.f3d](demos/rosbot/rosbot.f3d)
 
-## Primitive Collision Post-processing
+## Collision Geometry
 
-The standalone collision post-processor keeps the exported visual meshes and
-high-detail URDF unchanged. It creates a second URDF whose collision elements
-use simple URDF primitives instead of dense STL meshes.
+The default URDF already contains collision geometry. The exporter samples each
+visual STL and writes simple primitives only for sphere-, cylinder-, or
+capsule-like links. If a link does not match those simple shapes, the exporter
+uses the original visual STL as the collision mesh for that link. Capsule-like
+links along the same kinematic chain are smoothed so cylinders and their end
+spheres share a clean axis.
+
+For a more detailed collision model, run the optional CoACD post-processor
+outside Fusion 360. It keeps the original visual meshes and creates a second URDF
+whose collision elements reference convex decomposition STL files.
 
 Install its dependencies outside Fusion 360:
 
@@ -116,17 +124,17 @@ python -m pip install -r requirements-postprocess.txt
 Run it on an exported URDF:
 
 ```powershell
-python tools/postprocess_collision_meshes.py C:\path\robot_description\urdf\robot.urdf
+python tools/decompose_collision_meshes.py C:\path\robot_description\urdf\robot.urdf
 ```
 
 The default output is:
 
 ```text
-urdf/<robot>_collision_primitives.urdf
-debug_collision_primitives.csv
+urdf/<robot>_collision_coacd.urdf
+meshes/collision_coacd/<link>_<index>.stl
+debug_collision_coacd.csv
 ```
 
-The tool samples each collision STL, estimates the main body with a trimmed
-principal-axis fit, and replaces the mesh collision with `box`, `cylinder`,
-`sphere`, or a capsule-like `cylinder + two spheres` combination. Small holes,
-rope channels, screw holes, and small surface bumps are intentionally ignored.
+By default the CoACD tool limits each link to 32 convex hulls to keep runtime and
+simulator load bounded. Use `--max-convex-hulls -1` only when you want an
+unbounded high-detail decomposition and are prepared for longer processing time.

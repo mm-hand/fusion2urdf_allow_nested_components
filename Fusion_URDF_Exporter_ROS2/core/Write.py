@@ -33,6 +33,7 @@ def write_plain_urdf(joints_dict, links_dict, package_name, robot_name, save_dir
                 visual_rpy=link_data.get('visual_origin_rpy'),
                 collision_xyz=link_data.get('collision_origin_xyz'),
                 collision_rpy=link_data.get('collision_origin_rpy'),
+                collision_primitives=link_data.get('collision_primitives'),
                 mass=link_data.get('mass'),
                 inertial_xyz=link_data.get('inertial_origin_xyz'),
                 inertial_rpy=link_data.get('inertial_origin_rpy'),
@@ -96,6 +97,7 @@ def write_debug_export_graph(root, links_dict, joints_dict, save_dir, mesh_expor
                 _safe_value(link.get('inertial_origin_xyz')),
                 _safe_value(link.get('inertial_origin_rpy')),
             ))
+            f.write('  collision primitives: {}\n'.format(_safe_value(link.get('collision_primitives'))))
             if mesh_result is not None:
                 f.write('  expected mesh path: {}\n'.format(mesh_result.get('expected_mesh_path')))
                 f.write('  copied body count: {}\n'.format(mesh_result.get('copied_body_count')))

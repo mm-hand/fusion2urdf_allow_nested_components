@@ -1,0 +1,382 @@
+# -*- coding: utf-8 -*-
+
+import sys
+import tempfile
+import types
+import unittest
+from pathlib import Path
+from xml.etree import ElementTree
+
+adsk = types.ModuleType("adsk")
+adsk.core = types.ModuleType("adsk.core")
+adsk.fusion = types.ModuleType("adsk.fusion")
+adsk.fusion.CalculationAccuracy = types.SimpleNamespace(VeryHighCalculationAccuracy=0)
+sys.modules.setdefault("adsk", adsk)
+sys.modules.setdefault("adsk.core", adsk.core)
+sys.modules.setdefault("adsk.fusion", adsk.fusion)
+
+from Fusion_URDF_Exporter_ROS2.core import Collision, Link
+from tools import decompose_collision_meshes
+
+
+class PrimitiveCollisionTests(unittest.TestCase):
+    def test_box_points_fall_back_to_mesh(self):
+        points = _box_points(0.02, 0.008, 0.004)
+        primitives, _extents = Collision._fit_primitives(points, Collision.DEFAULT_SETTINGS)
+
+        self.assertEqual(["mesh"], [primitive["type"] for primitive in primitives])
+
+    def test_l_shape_points_fall_back_to_mesh(self):
+        points = (
+            _translated(_dense_box_points(0.030, 0.010, 0.006), [0.000, 0.000, 0.000]) +
+            _translated(_dense_box_points(0.010, 0.026, 0.006), [-0.010, 0.008, 0.000])
+        )
+        settings = dict(Collision.DEFAULT_SETTINGS)
+        settings.update({
+            "trim_percent": 0.0,
+            "padding_mm": 0.0,
+        })
+
+        primitives, _extents = Collision._fit_primitives(points, settings)
+
+        self.assertEqual(["mesh"], [primitive["type"] for primitive in primitives])
+
+    def test_near_round_points_fit_sphere(self):
+        points = _box_points(0.010, 0.010, 0.009)
+        primitives, _extents = Collision._fit_primitives(points, Collision.DEFAULT_SETTINGS)
+
+        self.assertEqual(["sphere"], [primitive["type"] for primitive in primitives])
+
+    def test_cylinder_points_fit_cylinder_when_capsule_disabled(self):
+        points = _cylinder_points(radius=0.002, length=0.020)
+        settings = dict(Collision.DEFAULT_SETTINGS)
+        settings["capsule_ratio"] = 99.0
+
+        primitives, _extents = Collision._fit_primitives(points, settings)
+
+        self.assertEqual(["cylinder"], [primitive["type"] for primitive in primitives])
+
+    def test_finger_like_points_fit_capsule_primitives(self):
+        points = _capsule_points(radius=0.002, length=0.020)
+        settings = dict(Collision.DEFAULT_SETTINGS)
+        settings["trim_percent"] = 0.0
+        settings["padding_mm"] = 0.0
+
+        primitives, _extents = Collision._fit_primitives(points, settings)
+
+        self.assertEqual(["cylinder", "sphere", "sphere"], [primitive["type"] for primitive in primitives])
+
+    def test_populate_collision_primitives_reads_visual_stl(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            mesh_dir = root / "meshes"
+            mesh_dir.mkdir()
+            _write_box_stl(mesh_dir / "base_link.stl", 20.0, 8.0, 4.0)
+            links = {
+                "base_link": {
+                    "mesh_filename": "../meshes/base_link.stl",
+                    "visual_origin_xyz": [-0.1, 0.0, 0.0],
+                    "visual_origin_rpy": [0.0, 0.0, 0.0],
+                }
+            }
+
+            rows = Collision.populate_collision_primitives(links, str(root), {
+                "trim_percent": 0.0,
+                "padding_mm": 0.0,
+            })
+
+            self.assertEqual(1, len(rows))
+            self.assertEqual("mesh", links["base_link"]["collision_primitives"][0]["type"])
+            self.assertEqual("../meshes/base_link.stl", links["base_link"]["collision_primitives"][0]["filename"])
+            self.assertEqual("0.001 0.001 0.001", links["base_link"]["collision_primitives"][0]["scale"])
+            self.assertAlmostEqual(-0.1, links["base_link"]["collision_primitives"][0]["xyz"][0], places=6)
+
+    def test_link_defaults_to_visual_mesh_collision(self):
+        link = Link.Link(
+            name="base_link",
+            mesh_filename="../meshes/base_link.stl",
+            visual_xyz=[-0.1, 0.2, 0.3],
+            visual_rpy=[0.0, 0.0, 0.0],
+        )
+
+        link.make_link_xml()
+        element = ElementTree.fromstring(link.link_xml)
+        visual_mesh = element.find("visual/geometry/mesh")
+        collision_origin = element.find("collision/origin")
+        collision_mesh = element.find("collision/geometry/mesh")
+
+        self.assertEqual("../meshes/base_link.stl", visual_mesh.get("filename"))
+        self.assertEqual("../meshes/base_link.stl", collision_mesh.get("filename"))
+        self.assertEqual("0.001 0.001 0.001", collision_mesh.get("scale"))
+        self.assertEqual("-0.1 0.2 0.3", collision_origin.get("xyz"))
+
+    def test_cylinder_chain_axes_are_smoothed_when_similar(self):
+        links = {
+            "a": {"collision_primitives": [_cylinder_primitive([0.0, 0.0, 1.0])]},
+            "b": {"collision_primitives": [_cylinder_primitive([0.08, 0.0, 0.997])]},
+        }
+        joints = {"j": {"parent": "a", "child": "b"}}
+        settings = dict(Collision.DEFAULT_SETTINGS)
+
+        Collision._smooth_cylinder_axes_by_chain(links, joints, settings)
+
+        axis_a = links["a"]["collision_primitives"][0]["axis"]
+        axis_b = links["b"]["collision_primitives"][0]["axis"]
+        self.assertAlmostEqual(1.0, abs(_dot(axis_a, axis_b)), places=6)
+        self.assertEqual("chain_1", links["a"]["collision_primitives"][0]["smoothing_group"])
+        self.assertEqual("chain_1", links["b"]["collision_primitives"][0]["smoothing_group"])
+
+    def test_capsule_spheres_are_projected_to_smoothed_axis(self):
+        links = {
+            "a": {"collision_primitives": _capsule_primitives([0.0, 0.0, 1.0], 0.001)},
+            "b": {"collision_primitives": _capsule_primitives([0.08, 0.0, 0.997], -0.001)},
+        }
+        joints = {"j": {"parent": "a", "child": "b"}}
+
+        Collision._smooth_capsule_axes_by_chain(links, joints, Collision.DEFAULT_SETTINGS)
+
+        for link in links.values():
+            cylinder = [p for p in link["collision_primitives"] if p["type"] == "cylinder"][0]
+            spheres = [p for p in link["collision_primitives"] if p["type"] == "sphere"]
+            self.assertEqual("chain_1", cylinder["smoothing_group"])
+            for sphere in spheres:
+                self.assertEqual("chain_1", sphere["smoothing_group"])
+                self.assertLess(_distance_to_axis(sphere["xyz"], cylinder["xyz"], cylinder["axis"]), 1e-9)
+
+    def test_distant_cylinder_axes_are_not_smoothed(self):
+        links = {
+            "a": {"collision_primitives": [_cylinder_primitive([0.0, 0.0, 1.0])]},
+            "b": {"collision_primitives": [_cylinder_primitive([1.0, 0.0, 0.0])]},
+        }
+        joints = {"j": {"parent": "a", "child": "b"}}
+
+        Collision._smooth_cylinder_axes_by_chain(links, joints, Collision.DEFAULT_SETTINGS)
+
+        self.assertEqual("", links["a"]["collision_primitives"][0]["smoothing_group"])
+        self.assertEqual("", links["b"]["collision_primitives"][0]["smoothing_group"])
+
+
+class CoacdToolTests(unittest.TestCase):
+    def test_missing_coacd_returns_error(self):
+        old_coacd = sys.modules.pop("coacd", None)
+        try:
+            code = decompose_collision_meshes.main(["missing.urdf"])
+        finally:
+            if old_coacd is not None:
+                sys.modules["coacd"] = old_coacd
+
+        self.assertEqual(1, code)
+
+    def test_fake_coacd_replaces_collision_with_convex_meshes(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            mesh_dir = root / "meshes"
+            urdf_dir = root / "urdf"
+            mesh_dir.mkdir()
+            urdf_dir.mkdir()
+            _write_box_stl(mesh_dir / "part.stl", 10.0, 10.0, 10.0)
+            urdf_path = urdf_dir / "robot.urdf"
+            urdf_path.write_text(
+                """<?xml version="1.0"?>
+<robot name="robot">
+  <link name="base_link">
+    <visual><origin xyz="0 0 0" rpy="0 0 0"/><geometry><mesh filename="../meshes/part.stl" scale="0.001 0.001 0.001"/></geometry></visual>
+    <collision><geometry><box size="1 1 1"/></geometry></collision>
+  </link>
+</robot>
+""",
+                encoding="utf-8",
+            )
+            with _fake_coacd_and_trimesh():
+                output = decompose_collision_meshes.process_urdf(urdf_path)
+
+            tree = ElementTree.parse(output)
+            visual = tree.find(".//visual/geometry/mesh")
+            collisions = tree.findall(".//collision/geometry/mesh")
+
+            self.assertEqual("../meshes/part.stl", visual.get("filename"))
+            self.assertEqual(2, len(collisions))
+            self.assertTrue((root / "meshes" / "collision_coacd" / "base_link_0.stl").exists())
+            self.assertTrue((root / "debug_collision_coacd.csv").exists())
+
+
+def _box_points(x, y, z):
+    return [
+        [sx * x * 0.5, sy * y * 0.5, sz * z * 0.5]
+        for sx in (-1.0, 1.0)
+        for sy in (-1.0, 1.0)
+        for sz in (-1.0, 1.0)
+    ]
+
+
+def _dense_box_points(x, y, z):
+    points = []
+    for px in (-0.5, 0.0, 0.5):
+        for py in (-0.5, 0.0, 0.5):
+            for pz in (-0.5, 0.0, 0.5):
+                points.append([px * x, py * y, pz * z])
+    return points
+
+
+def _translated(points, offset):
+    return [[point[i] + offset[i] for i in range(3)] for point in points]
+
+
+def _cylinder_primitive(axis):
+    normalized = Collision._normalize(axis)
+    rotation = Collision._rotation_with_z_axis(Collision._identity_rotation(), normalized)
+    rpy = Collision._matrix_to_rpy(Collision._transform_from_center_rotation([0.0, 0.0, 0.0], rotation))
+    return {
+        "type": "cylinder",
+        "axis": normalized,
+        "raw_axis": normalized,
+        "rpy": rpy,
+        "size": (0.002, 0.020),
+        "smoothing_group": "",
+        "smoothed_axis": "",
+        "note": "",
+    }
+
+
+def _sphere_primitive(center):
+    return {
+        "type": "sphere",
+        "xyz": center,
+        "rpy": [0.0, 0.0, 0.0],
+        "size": (0.002,),
+        "smoothing_group": "",
+        "smoothed_axis": "",
+        "note": "",
+    }
+
+
+def _capsule_primitives(axis, lateral_offset):
+    cylinder = _cylinder_primitive(axis)
+    cylinder["xyz"] = [0.0, 0.0, 0.0]
+    normalized = Collision._normalize(axis)
+    return [
+        cylinder,
+        _sphere_primitive([
+            -0.010 * normalized[0] + lateral_offset,
+            -0.010 * normalized[1],
+            -0.010 * normalized[2],
+        ]),
+        _sphere_primitive([
+            0.010 * normalized[0] + lateral_offset,
+            0.010 * normalized[1],
+            0.010 * normalized[2],
+        ]),
+    ]
+
+
+def _distance_to_axis(point, center, axis):
+    projected = Collision._project_point_to_axis(point, center, Collision._normalize(axis))
+    delta = [point[i] - projected[i] for i in range(3)]
+    return sum(value * value for value in delta) ** 0.5
+
+
+def _dot(a, b):
+    return sum(x * y for x, y in zip(a, b))
+
+
+def _cylinder_points(radius, length, count=32):
+    points = []
+    for z in (-length * 0.5, length * 0.5):
+        for i in range(count):
+            angle = 2.0 * 3.141592653589793 * i / count
+            points.append([radius * __import__("math").cos(angle), radius * __import__("math").sin(angle), z])
+    return points
+
+
+def _capsule_points(radius, length, count=32):
+    points = _cylinder_points(radius, length, count)
+    points.append([0.0, 0.0, -length * 0.5 - radius])
+    points.append([0.0, 0.0, length * 0.5 + radius])
+    return points
+
+
+def _write_box_stl(path, x, y, z):
+    vertices = [
+        (-x / 2, -y / 2, -z / 2),
+        (x / 2, -y / 2, -z / 2),
+        (x / 2, y / 2, -z / 2),
+        (-x / 2, y / 2, -z / 2),
+        (-x / 2, -y / 2, z / 2),
+        (x / 2, -y / 2, z / 2),
+        (x / 2, y / 2, z / 2),
+        (-x / 2, y / 2, z / 2),
+    ]
+    triangles = [
+        (0, 1, 2), (0, 2, 3),
+        (4, 6, 5), (4, 7, 6),
+        (0, 4, 5), (0, 5, 1),
+        (1, 5, 6), (1, 6, 2),
+        (2, 6, 7), (2, 7, 3),
+        (3, 7, 4), (3, 4, 0),
+    ]
+    with path.open("w", encoding="ascii") as handle:
+        handle.write("solid box\n")
+        for tri in triangles:
+            handle.write("facet normal 0 0 0\nouter loop\n")
+            for index in tri:
+                handle.write("vertex {} {} {}\n".format(*vertices[index]))
+            handle.write("endloop\nendfacet\n")
+        handle.write("endsolid box\n")
+
+
+class _fake_coacd_and_trimesh:
+    def __enter__(self):
+        self.old_coacd = sys.modules.get("coacd")
+        self.old_trimesh = sys.modules.get("trimesh")
+        coacd = types.ModuleType("coacd")
+        coacd.Mesh = lambda vertices, faces: types.SimpleNamespace(vertices=vertices, faces=faces)
+        coacd.run_coacd = lambda mesh, **_kwargs: [
+            (mesh.vertices, mesh.faces),
+            (mesh.vertices, mesh.faces),
+        ]
+        trimesh = types.ModuleType("trimesh")
+        trimesh.Scene = _FakeScene
+        trimesh.Trimesh = _FakeMesh
+        trimesh.util = types.SimpleNamespace(concatenate=lambda geometries: geometries[0])
+        trimesh.load = lambda *_args, **_kwargs: _FakeMesh()
+        sys.modules["coacd"] = coacd
+        sys.modules["trimesh"] = trimesh
+
+    def __exit__(self, *_exc):
+        if self.old_coacd is None:
+            sys.modules.pop("coacd", None)
+        else:
+            sys.modules["coacd"] = self.old_coacd
+        if self.old_trimesh is None:
+            sys.modules.pop("trimesh", None)
+        else:
+            sys.modules["trimesh"] = self.old_trimesh
+
+
+class _FakeScene:
+    geometry = {}
+
+
+class _FakeMesh:
+    def __init__(self, vertices=None, faces=None, process=False):
+        self.vertices = vertices or [(0, 0, 0), (1, 0, 0), (0, 1, 0), (0, 0, 1)]
+        self.faces = faces or [(0, 1, 2), (0, 1, 3)]
+
+    def copy(self):
+        return _FakeMesh(list(self.vertices), list(self.faces))
+
+    def process(self, validate=True):
+        return None
+
+    def merge_vertices(self):
+        return None
+
+    def remove_unreferenced_vertices(self):
+        return None
+
+    def export(self, path):
+        Path(path).write_text("solid fake\nendsolid fake\n", encoding="ascii")
+
+
+if __name__ == "__main__":
+    unittest.main()

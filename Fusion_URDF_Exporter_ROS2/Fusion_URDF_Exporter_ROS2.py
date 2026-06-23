@@ -4,7 +4,7 @@
 import adsk, adsk.core, adsk.fusion, traceback
 import os
 from .utils import utils
-from .core import Link, Joint, Write
+from .core import Link, Joint, Write, Collision
 
 
 def run(context):
@@ -68,22 +68,27 @@ def run(context):
             ui.messageBox(msg, title)
             return 0
 
-        urdf_path = Write.write_plain_urdf(joints_dict, links_dict, package_name, robot_name, save_dir)
-
         copied_occs = utils.copy_occs(root)
         mesh_export_results = utils.export_stl(design, save_dir, copied_occs)
-        Write.write_debug_export_graph(root, links_dict, joints_dict, save_dir, mesh_export_results)
-        Write.write_debug_joint_origin_candidates(joints_dict, save_dir)
-        Write.write_debug_joint_origin_trace(joints_dict, links_dict, save_dir)
 
         mesh_export_failures = utils.get_mesh_export_failures(mesh_export_results)
         if mesh_export_failures:
+            Write.write_debug_export_graph(root, links_dict, joints_dict, save_dir, mesh_export_results)
+            Write.write_debug_joint_origin_candidates(joints_dict, save_dir)
+            Write.write_debug_joint_origin_trace(joints_dict, links_dict, save_dir)
             failed_links = '\n'.join([
                 '{}: {}'.format(result.get('link_name'), result.get('error'))
                 for result in mesh_export_failures
             ])
             ui.messageBox('Some mesh files were not exported:\n\n' + failed_links + '\n\nSee debug_export_graph.txt for details.', title)
             return 0
+
+        collision_rows = Collision.populate_collision_primitives(links_dict, save_dir, joints_dict)
+        urdf_path = Write.write_plain_urdf(joints_dict, links_dict, package_name, robot_name, save_dir)
+        Write.write_debug_export_graph(root, links_dict, joints_dict, save_dir, mesh_export_results)
+        Write.write_debug_joint_origin_candidates(joints_dict, save_dir)
+        Write.write_debug_joint_origin_trace(joints_dict, links_dict, save_dir)
+        Collision.write_debug_collision_primitives(collision_rows, save_dir)
 
         ui.messageBox('Successfully created URDF:\n{}'.format(urdf_path), title)
 

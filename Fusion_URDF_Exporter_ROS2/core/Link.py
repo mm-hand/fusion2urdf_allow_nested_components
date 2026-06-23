@@ -21,6 +21,7 @@ class Link:
         visual_rpy=None,
         collision_xyz=None,
         collision_rpy=None,
+        collision_primitives=None,
         mass=None,
         inertial_xyz=None,
         inertial_rpy=None,
@@ -32,6 +33,7 @@ class Link:
         self.visual_rpy = visual_rpy or [0.0, 0.0, 0.0]
         self.collision_xyz = collision_xyz or list(self.visual_xyz)
         self.collision_rpy = collision_rpy or list(self.visual_rpy)
+        self.collision_primitives = collision_primitives or []
         self.mass = mass
         self.inertial_xyz = inertial_xyz
         self.inertial_rpy = inertial_rpy or [0.0, 0.0, 0.0]
@@ -77,20 +79,47 @@ class Link:
             material = SubElement(visual, 'material')
             material.attrib = {'name': 'silver'}
 
-            collision = SubElement(link, 'collision')
-            origin_c = SubElement(collision, 'origin')
-            origin_c.attrib = {
-                'xyz': _format_vector(self.collision_xyz),
-                'rpy': _format_vector(self.collision_rpy),
-            }
-            geometry_c = SubElement(collision, 'geometry')
-            mesh_c = SubElement(geometry_c, 'mesh')
-            mesh_c.attrib = {
+            collision_primitives = self.collision_primitives or [{
+                'type': 'mesh',
+                'xyz': self.collision_xyz,
+                'rpy': self.collision_rpy,
                 'filename': self.mesh_filename,
                 'scale': '0.001 0.001 0.001',
-            }
+            }]
+            for index, primitive in enumerate(collision_primitives):
+                collision = SubElement(link, 'collision')
+                collision.attrib = {'name': 'collision_{}'.format(index)}
+                origin_c = SubElement(collision, 'origin')
+                origin_c.attrib = {
+                    'xyz': _format_vector(primitive.get('xyz', [0.0, 0.0, 0.0])),
+                    'rpy': _format_vector(primitive.get('rpy', [0.0, 0.0, 0.0])),
+                }
+                geometry_c = SubElement(collision, 'geometry')
+                _make_collision_geometry(geometry_c, primitive)
 
         self.link_xml = "\n".join(utils.prettify(link).split("\n")[1:])
+
+
+def _make_collision_geometry(parent, primitive):
+    primitive_type = primitive.get('type')
+    size = primitive.get('size', [])
+    if primitive_type == 'cylinder':
+        cylinder = SubElement(parent, 'cylinder')
+        cylinder.attrib = {
+            'radius': str(size[0]),
+            'length': str(size[1]),
+        }
+    elif primitive_type == 'sphere':
+        sphere = SubElement(parent, 'sphere')
+        sphere.attrib = {'radius': str(size[0])}
+    elif primitive_type == 'mesh':
+        mesh = SubElement(parent, 'mesh')
+        mesh.attrib = {
+            'filename': primitive.get('filename'),
+            'scale': primitive.get('scale', '0.001 0.001 0.001'),
+        }
+    else:
+        raise ValueError('Unknown collision primitive type: {}'.format(primitive_type))
 
 
 def make_links_dict(root, msg):
