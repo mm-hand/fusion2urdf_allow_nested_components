@@ -101,11 +101,11 @@ The repository still includes the original example files:
 
 - [demos/rosbot/rosbot.f3d](demos/rosbot/rosbot.f3d)
 
-## Convex Collision Post-processing
+## Primitive Collision Post-processing
 
 The standalone collision post-processor keeps the exported visual meshes and
 high-detail URDF unchanged. It creates a second URDF whose collision elements
-reference one validated convex STL per link.
+use simple URDF primitives instead of dense STL meshes.
 
 Install its dependencies outside Fusion 360:
 
@@ -122,12 +122,11 @@ python tools/postprocess_collision_meshes.py C:\path\robot_description\urdf\robo
 The default output is:
 
 ```text
-urdf/<robot>_collision_lowpoly.urdf
-meshes/collision_convex/<mesh>_convex.stl
-debug_mesh_postprocess.csv
+urdf/<robot>_collision_primitives.urdf
+debug_collision_primitives.csv
 ```
 
-The default processing scale is 3 mm with 0.5 mm voxels. If that removes too
-much of a thin link, the tool automatically reduces the feature-removal scale.
-It writes the new URDF only after every generated collision mesh reloads as one
-connected, watertight, positive-volume convex body.
+The tool samples each collision STL, estimates the main body with a trimmed
+principal-axis fit, and replaces the mesh collision with `box`, `cylinder`,
+`sphere`, or a capsule-like `cylinder + two spheres` combination. Small holes,
+rope channels, screw holes, and small surface bumps are intentionally ignored.
