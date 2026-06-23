@@ -40,6 +40,11 @@ DEFAULT_SETTINGS = {
     'cylinder_ratio': 1.35,
     'round_ratio_tolerance': 0.25,
     'sphere_ratio': 1.25,
+    'radius_percentile': 92.0,
+    'radius_bins': 9,
+    'radius_axial_trim_percent': 15.0,
+    'radius_bin_min_fraction': 0.02,
+    'radius_bin_select_percentile': 50.0,
     'axis_smoothing_angle_deg': 18.0,
     'axis_smoothing_min_group': 2,
 }
@@ -196,7 +201,7 @@ def _fit_primitives(points, settings):
         return [_primitive('sphere', center, _identity_rotation(), (radius,), 'near-equal principal extents')], extents
 
     if longest_to_mid >= settings['capsule_ratio'] and round_section:
-        radius = 0.5 * max(mid_extent, short_extent)
+        radius = _robust_radius(points, center, long_axis, settings)
         cylinder_length = max(long_extent - 2.0 * radius, 0.0)
         if cylinder_length <= 1e-9:
             return [_primitive('sphere', center, _identity_rotation(), (radius,), 'capsule collapsed to sphere')], extents
@@ -209,11 +214,64 @@ def _fit_primitives(points, settings):
         ], extents
 
     if longest_to_mid >= settings['cylinder_ratio'] and round_section:
-        radius = 0.5 * max(mid_extent, short_extent)
+        radius = _robust_radius(points, center, long_axis, settings)
         rotation = _right_handed([mid_axis, short_axis, long_axis])
         return [_primitive('cylinder', center, rotation, (radius, long_extent), 'elongated round section', axis=long_axis)], extents
 
     return [_primitive('mesh', [0.0, 0.0, 0.0], _identity_rotation(), (), 'visual mesh fallback')], extents
+
+
+def _robust_radius(points, center, axis, settings):
+    binned_radius = _binned_body_radius(points, center, axis, settings)
+    if binned_radius is not None:
+        return binned_radius
+    return _global_radial_percentile(points, center, axis, settings)
+
+
+def _binned_body_radius(points, center, axis, settings):
+    normalized_axis = _normalize(axis)
+    axial_values = [_dot(_sub(point, center), normalized_axis) for point in points]
+    trim = min(40.0, max(0.0, float(settings.get('radius_axial_trim_percent', 15.0))))
+    lower = _percentile(axial_values, trim)
+    upper = _percentile(axial_values, 100.0 - trim)
+    if upper <= lower:
+        return None
+
+    bin_count = max(3, int(settings.get('radius_bins', 9)))
+    bins = [[] for _i in range(bin_count)]
+    min_points = max(4, int(math.ceil(len(points) * float(settings.get('radius_bin_min_fraction', 0.02)))))
+    for point, axial in zip(points, axial_values):
+        if axial < lower or axial > upper:
+            continue
+        position = (axial - lower) / max(upper - lower, 1e-12)
+        index = min(bin_count - 1, max(0, int(position * bin_count)))
+        projected = _project_point_to_axis(point, center, normalized_axis)
+        delta = _sub(point, projected)
+        bins[index].append(math.sqrt(_dot(delta, delta)))
+
+    bin_radii = []
+    percentile = min(100.0, max(50.0, float(settings.get('radius_percentile', 92.0))))
+    for distances in bins:
+        if len(distances) >= min_points:
+            bin_radii.append(_percentile(distances, percentile))
+    if len(bin_radii) < 2:
+        return None
+
+    selected_percentile = min(100.0, max(0.0, float(settings.get('radius_bin_select_percentile', 50.0))))
+    padding_m = settings['padding_mm'] * 0.001
+    return max(_percentile(bin_radii, selected_percentile) + padding_m, 1e-9)
+
+
+def _global_radial_percentile(points, center, axis, settings):
+    distances = []
+    normalized_axis = _normalize(axis)
+    for point in points:
+        projected = _project_point_to_axis(point, center, normalized_axis)
+        delta = _sub(point, projected)
+        distances.append(math.sqrt(_dot(delta, delta)))
+    percentile = min(100.0, max(50.0, float(settings.get('radius_percentile', 92.0))))
+    padding_m = settings['padding_mm'] * 0.001
+    return max(_percentile(distances, percentile) + padding_m, 1e-9)
 
 
 def _principal_frame(points, trim_percent, padding_m):
@@ -345,6 +403,7 @@ def _capsule_group_for_link(link):
     return {
         'cylinder': cylinder,
         'spheres': spheres[:2],
+        'link': link,
     }
 
 
@@ -352,7 +411,7 @@ def _axis_similarity_groups(component, capsule_by_link, settings):
     threshold = math.cos(math.radians(settings['axis_smoothing_angle_deg']))
     groups = []
     for link_name in component:
-        axis = capsule_by_link[link_name]['cylinder'].get('axis')
+        axis = _capsule_axis_base(capsule_by_link[link_name])
         placed = False
         for group in groups:
             reference = _average_axis(group, capsule_by_link)
@@ -367,33 +426,132 @@ def _axis_similarity_groups(component, capsule_by_link, settings):
 
 def _apply_capsule_axis_smoothing(group, capsule_by_link, group_name):
     average = _average_axis(group, capsule_by_link)
+    line_point = _common_centerline_point(group, capsule_by_link, average)
     for link_name in group:
         capsule = capsule_by_link[link_name]
+        link = capsule.get('link', {})
         primitive = capsule['cylinder']
-        axis = _normalize(primitive.get('axis'))
+        axis = _capsule_axis_base(capsule)
         if _dot(axis, average) < 0.0:
-            average_for_link = [-value for value in average]
+            average_for_base = [-value for value in average]
         else:
-            average_for_link = average
+            average_for_base = average
+        average_for_link = _base_axis_to_link(link, average_for_base)
         rotation = _rotation_columns_from_rpy(primitive.get('rpy', [0.0, 0.0, 0.0]))
         smoothed_rotation = _rotation_with_z_axis(rotation, average_for_link)
         primitive['rpy'] = _round_vector(_matrix_to_rpy(_transform_from_center_rotation([0.0, 0.0, 0.0], smoothed_rotation)))
         primitive['axis'] = _round_vector(average_for_link)
-        primitive['smoothed_axis'] = _vector_text(average_for_link)
+        old_center_base = _link_point_to_base(link, primitive.get('xyz', [0.0, 0.0, 0.0]))
+        new_center_base = _project_point_to_axis(old_center_base, line_point, average_for_base)
+        center_shift_base = _sub(new_center_base, old_center_base)
+        primitive['xyz'] = _round_vector(_base_point_to_link(link, new_center_base))
+        primitive['smoothed_axis'] = _vector_text(average_for_base)
         primitive['smoothing_group'] = group_name
-        primitive['note'] = 'axis smoothed by kinematic chain'
-        _project_capsule_spheres_to_axis(capsule, average_for_link, group_name)
+        primitive['note'] = 'axis and centerline smoothed in base frame'
+        _project_capsule_spheres_to_axis(capsule, average_for_base, group_name, center_shift_base)
 
 
-def _project_capsule_spheres_to_axis(capsule, axis, group_name):
+def _common_centerline_point(group, capsule_by_link, axis):
+    normalized_axis = _normalize(axis)
+    lateral_sum = [0.0, 0.0, 0.0]
+    for link_name in group:
+        capsule = capsule_by_link[link_name]
+        center = _link_point_to_base(capsule.get('link', {}), capsule['cylinder'].get('xyz', [0.0, 0.0, 0.0]))
+        axial = [normalized_axis[i] * _dot(center, normalized_axis) for i in range(3)]
+        lateral_sum = _add(lateral_sum, _sub(center, axial))
+    count = float(max(len(group), 1))
+    return [value / count for value in lateral_sum]
+
+
+def _project_capsule_spheres_to_axis(capsule, axis, group_name, center_shift_base=None):
+    link = capsule.get('link', {})
     cylinder = capsule['cylinder']
-    center = cylinder.get('xyz', [0.0, 0.0, 0.0])
+    center = _link_point_to_base(link, cylinder.get('xyz', [0.0, 0.0, 0.0]))
     normalized_axis = _normalize(axis)
     for sphere in capsule.get('spheres', []):
-        sphere['xyz'] = _round_vector(_project_point_to_axis(sphere.get('xyz', center), center, normalized_axis))
+        point = _link_point_to_base(link, sphere.get('xyz', [0.0, 0.0, 0.0]))
+        if center_shift_base is not None:
+            point = _add(point, center_shift_base)
+        sphere['xyz'] = _round_vector(_project_point_to_axis(point, center, normalized_axis))
+        sphere['xyz'] = _round_vector(_base_point_to_link(link, sphere['xyz']))
         sphere['smoothing_group'] = group_name
         sphere['smoothed_axis'] = _vector_text(normalized_axis)
-        sphere['note'] = 'sphere center projected to smoothed capsule axis'
+        sphere['note'] = 'sphere center projected to smoothed base-frame capsule centerline'
+
+
+def _capsule_axis_base(capsule):
+    return _link_axis_to_base(capsule.get('link', {}), capsule['cylinder'].get('axis', [0.0, 0.0, 1.0]))
+
+
+def _link_point_to_base(link, point_m):
+    frame = _link_frame_cm(link)
+    return _cm_to_m_vector(_matrix_transform_point(frame, _m_to_cm_vector(point_m)))
+
+
+def _base_point_to_link(link, point_m):
+    frame = _matrix_inverse_rigid(_link_frame_cm(link))
+    return _cm_to_m_vector(_matrix_transform_point(frame, _m_to_cm_vector(point_m)))
+
+
+def _link_axis_to_base(link, axis):
+    return _normalize(_matrix_transform_vector(_link_frame_cm(link), axis))
+
+
+def _base_axis_to_link(link, axis):
+    frame = _matrix_inverse_rigid(_link_frame_cm(link))
+    return _normalize(_matrix_transform_vector(frame, axis))
+
+
+def _link_frame_cm(link):
+    return link.get('link_frame_transform_cm') or _identity_transform()
+
+
+def _identity_transform():
+    return [
+        1.0, 0.0, 0.0, 0.0,
+        0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0,
+        0.0, 0.0, 0.0, 1.0,
+    ]
+
+
+def _matrix_inverse_rigid(matrix):
+    result = _identity_transform()
+    for row in range(3):
+        for col in range(3):
+            result[row * 4 + col] = matrix[col * 4 + row]
+    translation = [matrix[3], matrix[7], matrix[11]]
+    result[3] = -sum(result[0 * 4 + col] * translation[col] for col in range(3))
+    result[7] = -sum(result[1 * 4 + col] * translation[col] for col in range(3))
+    result[11] = -sum(result[2 * 4 + col] * translation[col] for col in range(3))
+    return result
+
+
+def _matrix_transform_point(matrix, point):
+    return [
+        matrix[row * 4 + 0] * point[0] +
+        matrix[row * 4 + 1] * point[1] +
+        matrix[row * 4 + 2] * point[2] +
+        matrix[row * 4 + 3]
+        for row in range(3)
+    ]
+
+
+def _matrix_transform_vector(matrix, vector):
+    return [
+        matrix[row * 4 + 0] * vector[0] +
+        matrix[row * 4 + 1] * vector[1] +
+        matrix[row * 4 + 2] * vector[2]
+        for row in range(3)
+    ]
+
+
+def _m_to_cm_vector(vector):
+    return [value * 100.0 for value in vector]
+
+
+def _cm_to_m_vector(vector):
+    return [value / 100.0 for value in vector]
 
 
 def _primitive_distance_to_axis(primitive, cylinder):
@@ -413,7 +571,7 @@ def _project_point_to_axis(point, center, axis):
 def _average_axis(group, capsule_by_link):
     total = [0.0, 0.0, 0.0]
     for index, link_name in enumerate(group):
-        axis = _normalize(capsule_by_link[link_name]['cylinder'].get('axis'))
+        axis = _capsule_axis_base(capsule_by_link[link_name])
         if index > 0 and _dot(total, axis) < 0.0:
             axis = [-value for value in axis]
         total = _add(total, axis)

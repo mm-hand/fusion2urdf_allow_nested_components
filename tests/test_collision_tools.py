@@ -143,6 +143,53 @@ class PrimitiveCollisionTests(unittest.TestCase):
                 self.assertEqual("chain_1", sphere["smoothing_group"])
                 self.assertLess(_distance_to_axis(sphere["xyz"], cylinder["xyz"], cylinder["axis"]), 1e-9)
 
+    def test_capsule_chain_centers_are_moved_to_common_base_centerline(self):
+        links = {
+            "a": {"collision_primitives": _translated_primitives(
+                _capsule_primitives([0.0, 0.0, 1.0], 0.0),
+                [0.004, 0.0, 0.0],
+            ), "link_frame_transform_cm": _translation_frame_cm(1.0, 0.0, 0.0)},
+            "b": {"collision_primitives": _translated_primitives(
+                _capsule_primitives([0.0, 0.0, 1.0], 0.0),
+                [-0.002, 0.0, 0.0],
+            ), "link_frame_transform_cm": _translation_frame_cm(-2.0, 0.0, 0.0)},
+            "c": {"collision_primitives": _translated_primitives(
+                _capsule_primitives([0.0, 0.0, 1.0], 0.0),
+                [0.001, 0.0, 0.0],
+            ), "link_frame_transform_cm": _translation_frame_cm(0.5, 0.0, 0.0)},
+        }
+        joints = {
+            "j1": {"parent": "a", "child": "b"},
+            "j2": {"parent": "b", "child": "c"},
+        }
+
+        Collision._smooth_capsule_axes_by_chain(links, joints, Collision.DEFAULT_SETTINGS)
+
+        centers = [
+            _cylinder_center_base(link)
+            for link in links.values()
+        ]
+        for center in centers[1:]:
+            self.assertAlmostEqual(centers[0][0], center[0], places=8)
+            self.assertAlmostEqual(centers[0][1], center[1], places=8)
+        for link in links.values():
+            cylinder = [p for p in link["collision_primitives"] if p["type"] == "cylinder"][0]
+            self.assertIn("base frame", cylinder["note"])
+            for sphere in [p for p in link["collision_primitives"] if p["type"] == "sphere"]:
+                self.assertLess(_distance_to_axis(sphere["xyz"], cylinder["xyz"], cylinder["axis"]), 1e-9)
+
+    def test_capsule_radius_uses_binned_body_radius(self):
+        points = _multi_ring_cylinder_points(radius=0.002, length=0.030, rings=9, count=48)
+        points.extend(_ring_points(radius=0.007, z=-0.020, count=96))
+        settings = dict(Collision.DEFAULT_SETTINGS)
+        settings["trim_percent"] = 0.0
+        settings["padding_mm"] = 0.0
+
+        primitives, _extents = Collision._fit_primitives(points, settings)
+
+        self.assertEqual(["cylinder", "sphere", "sphere"], [primitive["type"] for primitive in primitives])
+        self.assertLess(primitives[0]["size"][0], 0.003)
+
     def test_distant_cylinder_axes_are_not_smoothed(self):
         links = {
             "a": {"collision_primitives": [_cylinder_primitive([0.0, 0.0, 1.0])]},
@@ -269,6 +316,32 @@ def _capsule_primitives(axis, lateral_offset):
     ]
 
 
+def _translated_primitives(primitives, offset):
+    translated = []
+    for primitive in primitives:
+        moved = dict(primitive)
+        moved["xyz"] = [
+            primitive.get("xyz", [0.0, 0.0, 0.0])[i] + offset[i]
+            for i in range(3)
+        ]
+        translated.append(moved)
+    return translated
+
+
+def _translation_frame_cm(x, y, z):
+    return [
+        1.0, 0.0, 0.0, x,
+        0.0, 1.0, 0.0, y,
+        0.0, 0.0, 1.0, z,
+        0.0, 0.0, 0.0, 1.0,
+    ]
+
+
+def _cylinder_center_base(link):
+    cylinder = [p for p in link["collision_primitives"] if p["type"] == "cylinder"][0]
+    return Collision._link_point_to_base(link, cylinder["xyz"])
+
+
 def _distance_to_axis(point, center, axis):
     projected = Collision._project_point_to_axis(point, center, Collision._normalize(axis))
     delta = [point[i] - projected[i] for i in range(3)]
@@ -282,9 +355,23 @@ def _dot(a, b):
 def _cylinder_points(radius, length, count=32):
     points = []
     for z in (-length * 0.5, length * 0.5):
-        for i in range(count):
-            angle = 2.0 * 3.141592653589793 * i / count
-            points.append([radius * __import__("math").cos(angle), radius * __import__("math").sin(angle), z])
+        points.extend(_ring_points(radius, z, count))
+    return points
+
+
+def _multi_ring_cylinder_points(radius, length, rings, count=32):
+    points = []
+    for index in range(rings):
+        z = -length * 0.5 + length * float(index) / float(max(rings - 1, 1))
+        points.extend(_ring_points(radius, z, count))
+    return points
+
+
+def _ring_points(radius, z, count=32):
+    points = []
+    for i in range(count):
+        angle = 2.0 * 3.141592653589793 * i / count
+        points.append([radius * __import__("math").cos(angle), radius * __import__("math").sin(angle), z])
     return points
 
 
