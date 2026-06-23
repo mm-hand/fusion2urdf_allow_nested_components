@@ -99,14 +99,35 @@ These cases are not handled automatically and may require manual URDF editing:
 
 The repository still includes the original example files:
 
-- [demos/basic_robot.f3d](demos/basic_robot.f3d)
 - [demos/rosbot/rosbot.f3d](demos/rosbot/rosbot.f3d)
 
-The historical ROS 2 package examples are also kept for reference:
+## Convex Collision Post-processing
 
-- [demos/rosbot/generated_pkg](demos/rosbot/generated_pkg)
-- [demos/rosbot/modified_pkg](demos/rosbot/modified_pkg)
+The standalone collision post-processor keeps the exported visual meshes and
+high-detail URDF unchanged. It creates a second URDF whose collision elements
+reference one validated convex STL per link.
 
-Those package examples show how the older exporter output was used with ROS 2 and Gazebo. The current exporter intentionally creates only plain URDF, STL meshes, and debug files.
+Install its dependencies outside Fusion 360:
 
-`README.pdf` is retained as an old reference artifact, but this `README.md` is the maintained documentation for the current exporter.
+```powershell
+python -m pip install -r requirements-postprocess.txt
+```
+
+Run it on an exported URDF:
+
+```powershell
+python tools/postprocess_collision_meshes.py C:\path\robot_description\urdf\robot.urdf
+```
+
+The default output is:
+
+```text
+urdf/<robot>_collision_lowpoly.urdf
+meshes/collision_convex/<mesh>_convex.stl
+debug_mesh_postprocess.csv
+```
+
+The default processing scale is 3 mm with 0.5 mm voxels. If that removes too
+much of a thin link, the tool automatically reduces the feature-removal scale.
+It writes the new URDF only after every generated collision mesh reloads as one
+connected, watertight, positive-volume convex body.
