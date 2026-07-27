@@ -6,6 +6,7 @@ Pure URDF and debug file writers.
 import csv
 import os
 from . import Link, Joint
+from ..utils import utils
 
 
 def write_plain_urdf(joints_dict, links_dict, package_name, robot_name, save_dir):
@@ -111,6 +112,10 @@ def write_debug_export_graph(root, links_dict, joints_dict, save_dir, mesh_expor
             debug = joint.get('debug', {})
             f.write('- joint: {}\n'.format(joint_name))
             f.write('  source: {}\n'.format(debug.get('source')))
+            f.write('  relationship: {}\n'.format(debug.get('relationship_name')))
+            f.write('  Fusion zero angle rad: {}\n'.format(
+                _safe_value(debug.get('fusion_zero_angle_rad'))
+            ))
             f.write('  parent link: {}\n'.format(joint.get('parent')))
             f.write('  child link: {}\n'.format(joint.get('child')))
             f.write('  type: {}\n'.format(joint.get('type')))
@@ -134,6 +139,75 @@ def write_debug_export_graph(root, links_dict, joints_dict, save_dir, mesh_expor
             f.write('\n')
 
 
+def write_debug_fusion_relationships(root, save_dir):
+    """Write the raw Fusion relationship inventory before URDF conversion."""
+    file_name = os.path.join(save_dir, 'debug_fusion_relationships.txt')
+    with open(file_name, mode='w') as f:
+        f.write('Fusion relationship inventory\n')
+        f.write('Collected from flattened root-component API collections.\n\n')
+        for index, record in enumerate(utils.get_all_joint_records(root), start=1):
+            obj = record.get('joint')
+            f.write('- record: {}\n'.format(index))
+            f.write('  source: {}\n'.format(record.get('source')))
+            f.write('  name: {}\n'.format(_safe_attr(obj, 'name')))
+            f.write('  object type: {}\n'.format(_safe_attr(obj, 'objectType')))
+            motion = _safe_attr(obj, 'jointMotion', raw=True)
+            if motion is not None:
+                f.write('  joint type enum: {}\n'.format(_safe_attr(motion, 'jointType')))
+                f.write('  rotation value rad: {}\n'.format(
+                    _safe_attr(motion, 'rotationValue')
+                ))
+                f.write('  slide value cm: {}\n'.format(_safe_attr(motion, 'slideValue')))
+            relationships = _safe_attr(obj, 'geometricRelationships', raw=True)
+            if relationships is not None:
+                try:
+                    relationship_list = utils.collection_to_list(relationships)
+                except:
+                    relationship_list = []
+                f.write('  relationship count: {}\n'.format(len(relationship_list)))
+                for relationship_index, relationship in enumerate(relationship_list, start=1):
+                    f.write('  - relationship: {}\n'.format(relationship_index))
+                    f.write('    name: {}\n'.format(_safe_attr(relationship, 'name')))
+                    f.write('    is mate: {}\n'.format(_safe_attr(relationship, 'isMate')))
+                    f.write('    is suppressed: {}\n'.format(
+                        _safe_attr(relationship, 'isSuppressed')
+                    ))
+                    f.write('    offset/angle value: {}\n'.format(
+                        Joint._relationship_value(relationship)
+                    ))
+                    for side in ['One', 'Two']:
+                        entity = _safe_attr(
+                            relationship,
+                            'entity' + side,
+                            raw=True,
+                        )
+                        f.write('    entity{} type: {}\n'.format(
+                            side,
+                            _safe_attr(entity, 'objectType'),
+                        ))
+                        occurrence = Joint._entity_occurrence(entity)
+                        f.write('    entity{} occurrence: {}\n'.format(
+                            side,
+                            Joint._safe_occ_name(occurrence),
+                        ))
+                    reference = _safe_attr(
+                        relationship,
+                        'angleReferenceEntity',
+                        raw=True,
+                    )
+                    point, direction = Joint._entity_point_and_direction(reference)
+                    f.write('    angle reference type: {}\n'.format(
+                        _safe_attr(reference, 'objectType')
+                    ))
+                    f.write('    angle reference point cm: {}\n'.format(
+                        _safe_value(point)
+                    ))
+                    f.write('    angle reference direction: {}\n'.format(
+                        _safe_value(direction)
+                    ))
+            f.write('\n')
+
+
 def write_debug_joint_origin_candidates(joints_dict, save_dir):
     file_name = os.path.join(save_dir, 'debug_joint_origin_candidates.csv')
     candidate_columns = [
@@ -142,11 +216,14 @@ def write_debug_joint_origin_candidates(joints_dict, save_dir):
         'occurrence_one_origin_transform',
         'occurrence_two_origin_transform',
         'occurrence_transform',
+        'angle_reference_transform',
     ]
     fieldnames = [
         'joint_name',
         'unique_exported_joint_name',
         'source',
+        'relationship_name',
+        'fusion_zero_angle_rad',
         'joint_type',
         'parent_link',
         'child_link',
@@ -174,6 +251,8 @@ def write_debug_joint_origin_candidates(joints_dict, save_dir):
                 'joint_name': _safe_value(debug.get('joint_name', joint_name)),
                 'unique_exported_joint_name': _safe_value(joint_name),
                 'source': _safe_value(debug.get('source')),
+                'relationship_name': _safe_value(debug.get('relationship_name')),
+                'fusion_zero_angle_rad': _safe_value(debug.get('fusion_zero_angle_rad')),
                 'joint_type': _safe_value(joint.get('type')),
                 'parent_link': _safe_value(joint.get('parent')),
                 'child_link': _safe_value(joint.get('child')),
@@ -222,6 +301,10 @@ def write_debug_joint_origin_trace(joints_dict, links_dict, save_dir):
             f.write('- joint: {}\n'.format(joint_name))
             f.write('  fusion name: {}\n'.format(debug.get('joint_name', joint_name)))
             f.write('  source: {}\n'.format(debug.get('source')))
+            f.write('  relationship: {}\n'.format(debug.get('relationship_name')))
+            f.write('  Fusion zero angle rad: {}\n'.format(
+                _safe_value(debug.get('fusion_zero_angle_rad'))
+            ))
             f.write('  topology: {} -> {} ({})\n'.format(
                 joint.get('parent'),
                 joint.get('child'),
@@ -270,3 +353,13 @@ def _safe_value(value):
     if isinstance(value, list):
         return '[' + ', '.join([_safe_value(item) for item in value]) + ']'
     return str(value)
+
+
+def _safe_attr(obj, attribute, raw=False):
+    if obj is None:
+        return None
+    try:
+        value = getattr(obj, attribute)
+        return value if raw else _safe_value(value)
+    except:
+        return None

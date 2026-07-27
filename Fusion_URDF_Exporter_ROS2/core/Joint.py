@@ -72,13 +72,43 @@ def make_joints_dict(root, msg, links_dict):
     )
 
     for record in joint_records:
-        joint = record['joint']
-        sanitized_name = utils.sanitize_name(joint.name)
+        record['export_name'] = _joint_record_name(record)
+    primary_joint_names = set([
+        utils.sanitize_name(record['export_name'])
+        for record in joint_records
+        if record.get('source') != 'fusion_assembly_constraint'
+    ])
+    joint_records = [
+        record
+        for record in joint_records
+        if record.get('source') != 'fusion_assembly_constraint'
+        or utils.sanitize_name(record['export_name']) not in primary_joint_names
+    ]
+
+    for record in joint_records:
+        sanitized_name = utils.sanitize_name(record['export_name'])
         sanitized_joint_name_counts[sanitized_name] = sanitized_joint_name_counts.get(sanitized_name, 0) + 1
 
     for record in joint_records:
         joint = record['joint']
-        joint_dict = _make_explicit_joint_dict(joint, joint_type_list, world_to_base, links_dict)
+        source = record.get('source', 'fusion_joint')
+        if source == 'fusion_assembly_constraint' or _uses_geometric_relationships(joint):
+            joint_dict = _make_geometric_relationship_joint_dict(
+                joint,
+                world_to_base,
+                links_dict,
+                source,
+            )
+        else:
+            joint_dict = _make_explicit_joint_dict(
+                joint,
+                joint_type_list,
+                world_to_base,
+                links_dict,
+                source,
+            )
+        if joint_dict.get('skip'):
+            continue
         if joint_dict.get('error'):
             return joints_dict, joint_dict['error']
 
@@ -87,7 +117,7 @@ def make_joints_dict(root, msg, links_dict):
             return joints_dict, '{} is the child of more than one explicit joint. URDF requires a tree structure.'.format(child)
         explicit_child_links.add(child)
 
-        joint_name = utils.sanitize_name(joint.name)
+        joint_name = utils.sanitize_name(record['export_name'])
         if sanitized_joint_name_counts.get(joint_name, 0) > 1:
             joint_name = '{}_{}'.format(child, joint_name)
         joint_name = utils.make_unique_name(joint_name, used_joint_names)
@@ -99,7 +129,192 @@ def make_joints_dict(root, msg, links_dict):
     return joints_dict, success_msg
 
 
-def _make_explicit_joint_dict(joint, joint_type_list, world_to_base, links_dict):
+def _joint_record_name(record):
+    joint = record.get('joint')
+    if record.get('source') == 'fusion_assembly_constraint':
+        try:
+            angle_relationships = [
+                relationship
+                for relationship in utils.collection_to_list(joint.geometricRelationships)
+                if not relationship.isMate and not getattr(relationship, 'isSuppressed', False)
+            ]
+            if len(angle_relationships) == 1 and angle_relationships[0].name:
+                return angle_relationships[0].name
+        except:
+            pass
+    try:
+        return joint.name
+    except:
+        return 'unnamed_joint'
+
+
+def _uses_geometric_relationships(joint):
+    try:
+        if joint.jointMotion is not None:
+            return False
+    except:
+        pass
+    try:
+        return joint.geometricRelationships is not None
+    except:
+        return False
+
+
+def _make_geometric_relationship_joint_dict(constraint, world_to_base, links_dict, source):
+    """
+    Convert a face-based angle relationship into a revolute URDF joint.
+
+    Mate-only assembly constraints position rigid links and are intentionally
+    left to the implicit fixed-joint hierarchy.  An angle relationship defines
+    the two occurrences, its Fusion zero-angle parameter, and (normally) an
+    angle-reference edge or face that supplies the rotation axis.
+    """
+    try:
+        relationships = utils.collection_to_list(constraint.geometricRelationships)
+    except:
+        return {'skip': 'no geometric relationships'}
+
+    angle_relationships = []
+    for relationship in relationships:
+        try:
+            if relationship.isSuppressed:
+                continue
+        except:
+            pass
+        try:
+            if not relationship.isMate:
+                angle_relationships.append(relationship)
+        except:
+            pass
+
+    if not angle_relationships:
+        return {'skip': 'mate-only assembly constraint'}
+    if len(angle_relationships) > 1:
+        return {
+            'error': (
+                '{} contains more than one active angle relationship. '
+                'A single URDF joint can represent only one rotational degree of freedom.'
+            ).format(_safe_name(constraint))
+        }
+
+    relationship = angle_relationships[0]
+    try:
+        child_occ = _entity_occurrence(relationship.entityOne)
+        parent_occ = _entity_occurrence(relationship.entityTwo)
+    except:
+        child_occ = None
+        parent_occ = None
+    child_occ = utils.resolve_link_occurrence(child_occ) if child_occ is not None else None
+    parent_occ = utils.resolve_link_occurrence(parent_occ) if parent_occ is not None else None
+    if child_occ is None or parent_occ is None:
+        return {
+            'error': (
+                '{} does not expose two geometry-bearing occurrence endpoints. '
+                'Use component geometry proxies for both sides of the Fusion angle constraint.'
+            ).format(_safe_name(constraint))
+        }
+
+    child = utils.occurrence_link_name(child_occ)
+    parent = utils.occurrence_link_name(parent_occ)
+    if child not in links_dict or parent not in links_dict:
+        return {
+            'error': '{} references an occurrence that was not exported as a link.'.format(
+                _safe_name(constraint)
+            )
+        }
+    if child == parent:
+        return {
+            'error': '{} constrains geometry within the same exported link.'.format(
+                _safe_name(constraint)
+            )
+        }
+
+    reference_entity = None
+    try:
+        reference_entity = relationship.angleReferenceEntity
+    except:
+        pass
+    reference_point, reference_axis = _entity_point_and_direction(reference_entity)
+
+    entity_one_point, entity_one_direction = _entity_point_and_direction(
+        getattr(relationship, 'entityOne', None)
+    )
+    entity_two_point, entity_two_direction = _entity_point_and_direction(
+        getattr(relationship, 'entityTwo', None)
+    )
+    if reference_point is None:
+        reference_point = entity_one_point or entity_two_point
+    if reference_axis is None:
+        reference_axis = _cross_product(entity_one_direction, entity_two_direction)
+    if reference_point is None:
+        try:
+            reference_point = utils.matrix_translation(
+                utils.matrix_to_list(child_occ.transform)
+            )
+        except:
+            reference_point = None
+
+    axis = _axis_in_base_frame(reference_axis, world_to_base)
+    if axis is None:
+        return {
+            'error': (
+                '{} does not expose a usable angle reference axis. '
+                'Set Angle Reference to a linear/circular edge or planar face in Fusion.'
+            ).format(_safe_name(constraint))
+        }
+    point_base = utils.transform_point(world_to_base, reference_point)
+    if point_base is None:
+        return {'error': '{} does not expose a usable joint position.'.format(_safe_name(constraint))}
+
+    selected_link_frame = utils.identity_matrix()
+    selected_link_frame[3], selected_link_frame[7], selected_link_frame[11] = point_base
+    links_dict[child]['link_frame_transform_cm'] = selected_link_frame
+    links_dict[child]['link_frame_source'] = 'angle_relationship:{}'.format(
+        _safe_name(relationship)
+    )
+
+    zero_angle = _relationship_value(relationship)
+    debug = {
+        'source': source,
+        'joint_name': _safe_name(constraint),
+        'relationship_name': _safe_name(relationship),
+        'occurrence_one': _safe_occ_name(child_occ),
+        'occurrence_two': _safe_occ_name(parent_occ),
+        'resolved_parent_link': parent,
+        'resolved_child_link': child,
+        'joint_type': 'continuous',
+        'raw_axis': reference_axis,
+        'axis_in_base_frame': axis,
+        'raw_origin_one': reference_point,
+        'raw_origin_two': reference_point,
+        'candidate_error_cm': 0.0,
+        'selected_candidate': 'angle_reference_entity',
+        'joint_frame_transform_cm': selected_link_frame,
+        'selected_link_frame_transform_cm': selected_link_frame,
+        'origin_candidates': {
+            'angle_reference_transform': selected_link_frame,
+        },
+        'occurrence_one_transform_cm': links_dict[child].get('occurrence_transform_cm'),
+        'occurrence_two_transform_cm': links_dict[parent].get('occurrence_transform_cm'),
+        'selection_reason': 'Fusion angle reference defines the revolute axis and joint position',
+        'origin_warning': (
+            'Fusion AssemblyConstraint limit values are not exposed by the preview API; '
+            'exported as continuous.'
+        ),
+        'fusion_zero_angle_rad': zero_angle,
+    }
+    return {
+        'type': 'continuous',
+        'axis': axis,
+        'upper_limit': 0.0,
+        'lower_limit': 0.0,
+        'parent': parent,
+        'child': child,
+        'debug': debug,
+    }
+
+
+def _make_explicit_joint_dict(joint, joint_type_list, world_to_base, links_dict, source='fusion_joint'):
     joint_type = _joint_motion_type(joint, joint_type_list)
     parent_occ = utils.resolve_link_occurrence(joint.occurrenceTwo)
     child_occ = utils.resolve_link_occurrence(joint.occurrenceOne)
@@ -160,7 +375,7 @@ def _make_explicit_joint_dict(joint, joint_type_list, world_to_base, links_dict)
         return {'error': limit_error}
 
     debug = {
-        'source': 'fusion_joint',
+        'source': source,
         'joint_name': joint.name,
         'occurrence_one': _safe_occ_name(joint.occurrenceOne),
         'occurrence_two': _safe_occ_name(joint.occurrenceTwo),
@@ -271,6 +486,14 @@ def _joint_frame_transform(joint, side, world_to_base):
         matrix = joint.geometryOneTransform if side == 'one' else joint.geometryTwoTransform
         return utils.matrix_multiply(world_to_base, utils.matrix_to_list(matrix))
     except:
+        pass
+
+    # AsBuiltJoint does not expose geometryOneTransform/geometryTwoTransform.
+    # Its transform is the single assembly-context joint coordinate system and
+    # is therefore valid for both endpoints.
+    try:
+        return utils.matrix_multiply(world_to_base, utils.matrix_to_list(joint.transform))
+    except:
         return None
 
 
@@ -350,7 +573,14 @@ def _safe_joint_origin(joint, side):
     try:
         obj = joint.geometryOrOriginOne if side == 'one' else joint.geometryOrOriginTwo
     except:
-        return None
+        try:
+            return list(joint.geometry.origin.asArray())
+        except:
+            try:
+                matrix = utils.matrix_to_list(joint.transform)
+                return utils.matrix_translation(matrix)
+            except:
+                return None
     try:
         return list(obj.origin.asArray())
     except:
@@ -360,8 +590,111 @@ def _safe_joint_origin(joint, side):
             return None
 
 
+def _entity_occurrence(entity):
+    if entity is None:
+        return None
+    try:
+        return entity.assemblyContext
+    except:
+        pass
+    try:
+        return entity.body.assemblyContext
+    except:
+        return None
+
+
+def _entity_point_and_direction(entity):
+    if entity is None:
+        return None, None
+
+    geometry_candidates = []
+    for attribute in ['worldGeometry', 'geometry']:
+        try:
+            geometry = getattr(entity, attribute)
+            if geometry is not None:
+                geometry_candidates.append(geometry)
+        except:
+            pass
+    geometry_candidates.append(entity)
+
+    point = None
+    direction = None
+    for geometry in geometry_candidates:
+        if point is None:
+            for attribute in ['origin', 'center', 'startPoint', 'point']:
+                try:
+                    point = list(getattr(geometry, attribute).asArray())
+                    break
+                except:
+                    pass
+        if direction is None:
+            for attribute in ['direction', 'axis', 'normal']:
+                try:
+                    direction = list(getattr(geometry, attribute).asArray())
+                    break
+                except:
+                    pass
+        if direction is None:
+            try:
+                start_point = list(geometry.startPoint.asArray())
+                end_point = list(geometry.endPoint.asArray())
+                direction = [
+                    end_point[index] - start_point[index]
+                    for index in range(3)
+                ]
+            except:
+                pass
+
+    if point is None:
+        try:
+            point = list(entity.pointOnFace.asArray())
+        except:
+            pass
+    if point is None:
+        try:
+            point = list(entity.geometry.asArray())
+        except:
+            pass
+    if direction is None and point is not None:
+        try:
+            success, normal = entity.evaluator.getNormalAtPoint(entity.pointOnFace)
+            if success:
+                direction = list(normal.asArray())
+        except:
+            pass
+
+    return point, utils.normalize_vector(direction)
+
+
+def _cross_product(a, b):
+    if a is None or b is None:
+        return None
+    return utils.normalize_vector([
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ])
+
+
+def _relationship_value(relationship):
+    try:
+        return relationship.offsetOrAngle.value
+    except:
+        try:
+            return relationship.offsetOrAngleValue.realValue
+        except:
+            return None
+
+
 def _find_base_link(links_dict):
     return links_dict.get('base_link')
+
+
+def _safe_name(obj):
+    try:
+        return obj.name
+    except:
+        return 'unnamed'
 
 
 def _safe_occ_name(occ):

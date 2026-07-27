@@ -13,6 +13,8 @@ def run(context):
     success_msg = 'Successfully created URDF file'
     msg = success_msg
     save_dir = None
+    design = None
+    joint_position_states = []
 
     try:
         app = adsk.core.Application.get()
@@ -52,6 +54,15 @@ def run(context):
             os.mkdir(save_dir)
         except:
             pass
+
+        joint_position_states = utils.zero_joint_positions(root)
+        try:
+            design.computeAll()
+            adsk.doEvents()
+        except:
+            pass
+
+        Write.write_debug_fusion_relationships(root, save_dir)
 
         links_dict, msg = Link.make_links_dict(root, msg)
         if msg != success_msg:
@@ -105,3 +116,11 @@ def run(context):
             if save_dir:
                 error_msg += '\n\nSee export_error_traceback.txt in the export folder for details.'
             ui.messageBox(error_msg, title)
+    finally:
+        utils.restore_joint_positions(joint_position_states)
+        if design:
+            try:
+                design.computeAll()
+                adsk.doEvents()
+            except:
+                pass

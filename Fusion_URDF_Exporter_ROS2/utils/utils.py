@@ -480,13 +480,18 @@ def resolve_link_occurrence(occ):
 
 def get_all_joint_records(root):
     """
-    Collect joints from the root and nested components with their occurrence
-    context.
+    Collect joints and assembly constraints in root-component context.
+
+    Fusion keeps ordinary joints, as-built joints, and the newer face-based
+    assembly constraints in separate collections.  Prefer the flattened
+    ``all*`` collections because inferred/constraint-driven relationships are
+    not guaranteed to appear in a nested component's local ``joints``
+    collection.
     """
     joint_records = []
     seen = set()
 
-    def add_joint(joint, context_occ=None):
+    def add_joint(joint, context_occ=None, source='fusion_joint'):
         contextual_joint = joint
         context_key = 'root'
         if context_occ is not None:
@@ -505,27 +510,118 @@ def get_all_joint_records(root):
             joint_records.append({
                 'joint': contextual_joint,
                 'context_occurrence': context_occ,
+                'source': source,
             })
 
-    def add_joints_from_component(component, context_occ=None):
+    def add_joint_collection(component, collection_name, context_occ, source):
         try:
-            for joint in component.joints:
-                add_joint(joint, context_occ)
+            for joint in getattr(component, collection_name):
+                add_joint(joint, context_occ, source)
         except:
             pass
 
-    add_joints_from_component(root)
-    for occ in get_all_occurrences(root):
-        add_joints_from_component(occ.component, occ)
+    def add_joints_from_component(component, context_occ=None):
+        add_joint_collection(component, 'joints', context_occ, 'fusion_joint')
+        add_joint_collection(component, 'asBuiltJoints', context_occ, 'fusion_as_built_joint')
+        add_joint_collection(
+            component,
+            'assemblyConstraints',
+            context_occ,
+            'fusion_assembly_constraint',
+        )
+
+    flattened_collection_names = [
+        ('allJoints', 'fusion_joint'),
+        ('allAsBuiltJoints', 'fusion_as_built_joint'),
+        ('allAssemblyConstraints', 'fusion_assembly_constraint'),
+    ]
+    flattened_available = False
+    for collection_name, source in flattened_collection_names:
+        try:
+            collection = getattr(root, collection_name)
+            flattened_available = True
+            for joint in collection:
+                add_joint(joint, None, source)
+        except:
+            pass
+
+    if not flattened_available:
+        add_joints_from_component(root)
+        for occ in get_all_occurrences(root):
+            add_joints_from_component(occ.component, occ)
 
     return joint_records
 
 
 def get_all_joints(root):
     """
-    Collect joints from the root and nested components.
+    Collect joints and assembly constraints from the complete assembly.
     """
     return [record['joint'] for record in get_all_joint_records(root)]
+
+
+def zero_joint_positions(root):
+    """
+    Temporarily drive ordinary and as-built revolute/slider joints to q=0.
+
+    Returns opaque state records for ``restore_joint_positions``.  Fusion
+    exposes the current driven value separately from the joint's definition;
+    exporting at q=0 prevents the current canvas pose from being baked into the
+    URDF as its zero configuration.
+    """
+    states = []
+    seen = set()
+    for record in get_all_joint_records(root):
+        if record.get('source') == 'fusion_assembly_constraint':
+            continue
+        joint = record.get('joint')
+        try:
+            key = joint.entityToken
+        except:
+            key = str(id(joint))
+        if key in seen:
+            continue
+        seen.add(key)
+
+        try:
+            motion = joint.jointMotion
+            joint_type = motion.jointType
+        except:
+            continue
+
+        attribute = None
+        if joint_type == 1:
+            attribute = 'rotationValue'
+        elif joint_type == 2:
+            attribute = 'slideValue'
+        if attribute is None:
+            continue
+
+        try:
+            value = getattr(motion, attribute)
+            states.append({
+                'motion': motion,
+                'attribute': attribute,
+                'value': value,
+                'joint_name': getattr(joint, 'name', ''),
+                'zeroed': False,
+            })
+            setattr(motion, attribute, 0.0)
+            states[-1]['zeroed'] = True
+        except:
+            pass
+    return states
+
+
+def restore_joint_positions(states):
+    """Restore joint values captured by ``zero_joint_positions``."""
+    for state in reversed(states or []):
+        if not state.get('zeroed'):
+            continue
+        try:
+            setattr(state['motion'], state['attribute'], state['value'])
+        except:
+            pass
 
 
 def copy_occs(root):
