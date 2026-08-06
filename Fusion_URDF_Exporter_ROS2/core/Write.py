@@ -144,7 +144,7 @@ def write_debug_fusion_relationships(root, save_dir):
     file_name = os.path.join(save_dir, 'debug_fusion_relationships.txt')
     with open(file_name, mode='w') as f:
         f.write('Fusion relationship inventory\n')
-        f.write('Collected from flattened root-component API collections.\n\n')
+        f.write('Collected by merging flattened and component-local API collections.\n\n')
         for index, record in enumerate(utils.get_all_joint_records(root), start=1):
             obj = record.get('joint')
             f.write('- record: {}\n'.format(index))

@@ -484,27 +484,48 @@ def get_all_joint_records(root):
 
     Fusion keeps ordinary joints, as-built joints, and the newer face-based
     assembly constraints in separate collections.  Prefer the flattened
-    ``all*`` collections because inferred/constraint-driven relationships are
-    not guaranteed to appear in a nested component's local ``joints``
-    collection.
+    ``all*`` collections because they provide root-assembly proxies.  Also
+    merge the local collections because Fusion's preview inferred-joint API can
+    omit inferred joints from ``allJoints`` even though they are present in the
+    component's ``joints`` collection and visible in the browser.
     """
     joint_records = []
     seen = set()
 
     def add_joint(joint, context_occ=None, source='fusion_joint'):
         contextual_joint = joint
-        context_key = 'root'
         if context_occ is not None:
-            context_key = occurrence_key(context_occ)
             try:
                 contextual_joint = joint.createForAssemblyContext(context_occ)
             except:
                 contextual_joint = joint
 
+        assembly_context = context_occ
         try:
-            key = context_key + '|' + contextual_joint.entityToken
+            if contextual_joint.assemblyContext is not None:
+                assembly_context = contextual_joint.assemblyContext
         except:
-            key = context_key + '|' + contextual_joint.name
+            pass
+        context_key = (
+            occurrence_key(assembly_context)
+            if assembly_context is not None
+            else 'root'
+        )
+
+        native_joint = contextual_joint
+        try:
+            if contextual_joint.nativeObject is not None:
+                native_joint = contextual_joint.nativeObject
+        except:
+            pass
+        try:
+            entity_key = native_joint.entityToken
+        except:
+            try:
+                entity_key = native_joint.name
+            except:
+                entity_key = str(id(native_joint))
+        key = source + '|' + context_key + '|' + str(entity_key)
         if key not in seen:
             seen.add(key)
             joint_records.append({
@@ -535,20 +556,19 @@ def get_all_joint_records(root):
         ('allAsBuiltJoints', 'fusion_as_built_joint'),
         ('allAssemblyConstraints', 'fusion_assembly_constraint'),
     ]
-    flattened_available = False
     for collection_name, source in flattened_collection_names:
-        try:
-            collection = getattr(root, collection_name)
-            flattened_available = True
-            for joint in collection:
-                add_joint(joint, None, source)
-        except:
-            pass
+        add_joint_collection(root, collection_name, None, source)
 
-    if not flattened_available:
-        add_joints_from_component(root)
-        for occ in get_all_occurrences(root):
-            add_joints_from_component(occ.component, occ)
+    # The all* collections are not reliable for preview inferred joints in all
+    # Fusion builds.  Merge local collections and let add_joint de-duplicate
+    # native/root objects and assembly-context proxies.
+    add_joints_from_component(root)
+    try:
+        occurrences = get_all_occurrences(root)
+    except:
+        occurrences = []
+    for occ in occurrences:
+        add_joints_from_component(occ.component, occ)
 
     return joint_records
 

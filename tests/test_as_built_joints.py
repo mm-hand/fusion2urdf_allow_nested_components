@@ -174,6 +174,32 @@ class AsBuiltJointTests(unittest.TestCase):
             ],
         )
 
+    def test_local_inferred_joint_supplements_incomplete_all_joints(self):
+        regular = types.SimpleNamespace(
+            name="regular",
+            entityToken="regular-token",
+        )
+        inferred = types.SimpleNamespace(
+            name="Index_MCP_AA",
+            entityToken="inferred-token",
+            jointMotion=None,
+            geometricRelationships=[],
+        )
+        root = _Component([regular, inferred])
+        root.allJoints = [regular]
+        root.allAsBuiltJoints = []
+        root.allAssemblyConstraints = []
+
+        records = utils.get_all_joint_records(root)
+
+        self.assertEqual(
+            [(record["joint"].name, record["source"]) for record in records],
+            [
+                ("regular", "fusion_joint"),
+                ("Index_MCP_AA", "fusion_joint"),
+            ],
+        )
+
     def test_joint_positions_are_zeroed_and_restored(self):
         joint = _AsBuiltJoint()
         joint.jointMotion.rotationValue = 0.7
