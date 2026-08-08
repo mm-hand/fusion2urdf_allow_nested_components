@@ -113,7 +113,9 @@ spheres share a clean axis.
 
 For a more detailed collision model, run the optional CoACD post-processor
 outside Fusion 360. It keeps the original visual meshes and creates a second URDF
-whose collision elements reference convex decomposition STL files.
+whose collision elements reference convex decomposition STL files. Before CoACD
+runs, the post-processor builds a coarse voxel envelope for each link so internal
+holes and channels do not produce excessive collision detail.
 
 Install its dependencies outside Fusion 360:
 
@@ -124,7 +126,7 @@ python -m pip install -r requirements-postprocess.txt
 Run it on an exported URDF:
 
 ```powershell
-python tools/decompose_collision_meshes.py C:\path\robot_description\urdf\robot.urdf
+python tools/decompose_collision_meshes.py C:\path\robot_description\urdf\robot.urdf --max-convex-hulls 16
 ```
 
 The default output is:
@@ -135,6 +137,8 @@ meshes/collision_coacd/<link>_<index>.stl
 debug_collision_coacd.csv
 ```
 
-By default the CoACD tool limits each link to 32 convex hulls to keep runtime and
-simulator load bounded. Use `--max-convex-hulls -1` only when you want an
-unbounded high-detail decomposition and are prepared for longer processing time.
+By default the CoACD tool limits each link to 16 convex hulls to keep runtime and
+simulator load bounded. Use `--envelope-voxel-count` and
+`--envelope-close-iterations` to tune the envelope resolution and hole-closing
+strength. Use `--max-convex-hulls -1` only when you want an unbounded high-detail
+decomposition and are prepared for longer processing time.

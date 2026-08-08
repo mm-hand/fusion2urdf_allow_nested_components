@@ -204,6 +204,19 @@ class PrimitiveCollisionTests(unittest.TestCase):
 
 
 class CoacdToolTests(unittest.TestCase):
+    def test_parser_defaults_use_envelope_without_switches(self):
+        parser = decompose_collision_meshes._build_parser()
+        args = parser.parse_args(["robot.urdf"])
+
+        self.assertEqual(16, args.max_convex_hulls)
+        self.assertEqual(64, args.envelope_voxel_count)
+        self.assertEqual(3, args.envelope_close_iterations)
+        self.assertFalse(hasattr(args, "envelope"))
+        self.assertFalse(hasattr(args, "no_envelope"))
+
+    def test_progress_bar_is_stable(self):
+        self.assertEqual("[############------------]", decompose_collision_meshes._progress_bar(13, 27))
+
     def test_missing_coacd_returns_error(self):
         old_coacd = sys.modules.pop("coacd", None)
         try:
@@ -234,7 +247,7 @@ class CoacdToolTests(unittest.TestCase):
 """,
                 encoding="utf-8",
             )
-            with _fake_coacd_and_trimesh():
+            with _fake_coacd_and_trimesh() as fake:
                 output = decompose_collision_meshes.process_urdf(urdf_path)
 
             tree = ElementTree.parse(output)
@@ -245,6 +258,19 @@ class CoacdToolTests(unittest.TestCase):
             self.assertEqual(2, len(collisions))
             self.assertTrue((root / "meshes" / "collision_coacd" / "base_link_0.stl").exists())
             self.assertTrue((root / "debug_collision_coacd.csv").exists())
+            self.assertTrue(fake.coacd_received_envelope)
+
+    def test_envelope_mesh_is_non_empty(self):
+        with _fake_coacd_and_trimesh():
+            mesh = _FakeMesh()
+            envelope = decompose_collision_meshes._make_envelope_mesh(
+                mesh,
+                sys.modules["trimesh"],
+                decompose_collision_meshes.Settings(),
+            )
+
+        self.assertIsNot(mesh, envelope)
+        self.assertGreater(len(envelope.faces), 0)
 
 
 def _box_points(x, y, z):
@@ -415,19 +441,32 @@ class _fake_coacd_and_trimesh:
     def __enter__(self):
         self.old_coacd = sys.modules.get("coacd")
         self.old_trimesh = sys.modules.get("trimesh")
+        self.coacd_received_envelope = False
         coacd = types.ModuleType("coacd")
-        coacd.Mesh = lambda vertices, faces: types.SimpleNamespace(vertices=vertices, faces=faces)
-        coacd.run_coacd = lambda mesh, **_kwargs: [
-            (mesh.vertices, mesh.faces),
-            (mesh.vertices, mesh.faces),
-        ]
+
+        def make_coacd_mesh(vertices, faces):
+            is_envelope = bool(vertices and vertices[0][0] == 9.0)
+            return types.SimpleNamespace(vertices=vertices, faces=faces, is_envelope=is_envelope)
+
+        coacd.Mesh = make_coacd_mesh
+
+        def run_coacd(mesh, **_kwargs):
+            self.coacd_received_envelope = getattr(mesh, "is_envelope", False)
+            return [
+                (mesh.vertices, mesh.faces),
+                (mesh.vertices, mesh.faces),
+            ]
+
+        coacd.run_coacd = run_coacd
         trimesh = types.ModuleType("trimesh")
         trimesh.Scene = _FakeScene
         trimesh.Trimesh = _FakeMesh
         trimesh.util = types.SimpleNamespace(concatenate=lambda geometries: geometries[0])
+        trimesh.voxel = types.SimpleNamespace(VoxelGrid=_FakeVoxelGrid)
         trimesh.load = lambda *_args, **_kwargs: _FakeMesh()
         sys.modules["coacd"] = coacd
         sys.modules["trimesh"] = trimesh
+        return self
 
     def __exit__(self, *_exc):
         if self.old_coacd is None:
@@ -446,11 +485,16 @@ class _FakeScene:
 
 class _FakeMesh:
     def __init__(self, vertices=None, faces=None, process=False):
-        self.vertices = vertices or [(0, 0, 0), (1, 0, 0), (0, 1, 0), (0, 0, 1)]
-        self.faces = faces or [(0, 1, 2), (0, 1, 3)]
+        self.vertices = vertices if vertices is not None else [(0, 0, 0), (1, 0, 0), (0, 1, 0), (0, 0, 1)]
+        self.faces = faces if faces is not None else [(0, 1, 2), (0, 1, 3)]
+        self.extents = (1.0, 1.0, 1.0)
+        self.is_envelope = False
 
     def copy(self):
         return _FakeMesh(list(self.vertices), list(self.faces))
+
+    def voxelized(self, pitch):
+        return _FakeVoxels()
 
     def process(self, validate=True):
         return None
@@ -461,8 +505,39 @@ class _FakeMesh:
     def remove_unreferenced_vertices(self):
         return None
 
+    def apply_translation(self, _translation):
+        return self
+
+    def apply_transform(self, _transform):
+        return self
+
     def export(self, path):
         Path(path).write_text("solid fake\nendsolid fake\n", encoding="ascii")
+
+
+class _FakeVoxels:
+    matrix = __import__("numpy").array([[[True]]])
+    transform = [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
+
+
+class _FakeVoxelGrid:
+    def __init__(self, matrix, transform=None):
+        self.matrix = matrix
+        self.transform = transform
+
+    @property
+    def marching_cubes(self):
+        mesh = _FakeMesh(
+            vertices=[(9.0, 0.0, 0.0), (10.0, 0.0, 0.0), (9.0, 1.0, 0.0), (9.0, 0.0, 1.0)],
+            faces=[(0, 1, 2), (0, 1, 3)],
+        )
+        mesh.is_envelope = True
+        return mesh
 
 
 if __name__ == "__main__":
