@@ -142,3 +142,9 @@ simulator load bounded. Use `--envelope-voxel-count` and
 `--envelope-close-iterations` to tune the envelope resolution and hole-closing
 strength. Use `--max-convex-hulls -1` only when you want an unbounded high-detail
 decomposition and are prepared for longer processing time.
+
+## License
+
+MM-Hand licensing terms (software, hardware files, documentation, and how to request a commercial license) are in [LICENSE.md](LICENSE.md).
+
+This repository also contains a Fusion 360 add-in derived from *fusion2urdf* by Lentin Joseph. That upstream code remains under the MIT License (© 2024 Lentin Joseph, see [LICENSE](LICENSE)); the MM-Hand guide does not replace it.
