@@ -2,7 +2,6 @@
 
 > **Third-party notice.** This repository contains a Fusion 360 add-in derived from *fusion2urdf* by Lentin Joseph, licensed under the MIT License (© 2024 Lentin Joseph, see `LICENSE`). That MIT license continues to apply to the upstream code and is **not** replaced by this guide. The terms below apply to MM-Hand's own code, documentation and design files.
 
-
 _Last updated: 2026-12-08. This summary exists for clarity and does not replace the legal texts of the licenses it names. It is not legal advice._
 
 Copyright 漏 2026 The University of Hong Kong and Shenzhen Loop Area Institute (SLAI). These are "the Licensors". All rights are reserved except as expressly granted below.
